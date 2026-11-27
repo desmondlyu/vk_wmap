@@ -152,10 +152,10 @@ def write_html_map_with_log(
     colors: ColorScheme = DEFAULT_COLORS,
     max_dies: int | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
-) -> Path:
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path | None:
     """Write HTML wafer map with Per Die Datalog anchors and `<PRE>` sections."""
     p = Path(out_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
     target_dies = wm.visible_dies(require_bin=True)
     if max_dies is not None and max_dies > 0:
         target_dies = target_dies[:max_dies]
@@ -163,9 +163,14 @@ def write_html_map_with_log(
     sections: list[tuple[Die, str]] = []
     total = len(target_dies)
     for idx, d in enumerate(target_dies, 1):
+        if cancel_check is not None and cancel_check():
+            return None
         sections.append((d, extract_fn(d)))
         if progress_cb is not None:
             progress_cb(idx, total)
+
+    if cancel_check is not None and cancel_check():
+        return None
 
     content = render_html_map(
         wm,
@@ -175,5 +180,6 @@ def write_html_map_with_log(
         with_log=True,
         log_sections=sections,
     )
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(content.encode("utf-8"))
     return p

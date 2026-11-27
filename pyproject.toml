@@ -9,7 +9,6 @@ description = "Python rebuild of VK_WMap for T5830 wafer map parsing, reporting,
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.8",
-    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]

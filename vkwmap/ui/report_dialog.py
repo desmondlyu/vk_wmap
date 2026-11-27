@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QSize
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +16,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..ui_common.theme import DARK_THEME, ThemeTokens
+from .qt_theme import build_qt_stylesheet, svg_qicon
+
 
 class ReportDialog(QDialog):
     """Read-only ASCII report viewer with Copy and Save."""
@@ -24,12 +28,16 @@ class ReportDialog(QDialog):
         title: str,
         text: str,
         default_filename: str,
+        *,
+        theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._default_filename = default_filename
         self.setWindowTitle(title)
+        self.setWindowIcon(svg_qicon("bin_report", theme=theme, size=20))
         self.resize(620, 520)
+        self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
         self.editor = QPlainTextEdit(self)
@@ -43,6 +51,9 @@ class ReportDialog(QDialog):
         btn_copy = QPushButton("&Copy", self)
         btn_save = QPushButton("&Save", self)
         btn_close = QPushButton("&Close", self)
+        for btn, icon_name in ((btn_copy, "copy"), (btn_save, "save"), (btn_close, "exit")):
+            btn.setIcon(svg_qicon(icon_name, theme=theme, size=16))
+            btn.setIconSize(QSize(16, 16))
         row.addWidget(btn_copy)
         row.addWidget(btn_save)
         row.addStretch(1)

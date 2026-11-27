@@ -112,7 +112,7 @@ def _run_datalog(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_gui(wmd_path: Path | None, mode: RangeMode = "compat") -> int:
+def _run_qt_gui(wmd_path: Path | None, mode: RangeMode = "compat") -> int:
     from PySide6.QtWidgets import QApplication
 
     from .ui.main_window import MainWindow
@@ -121,6 +121,10 @@ def _run_gui(wmd_path: Path | None, mode: RangeMode = "compat") -> int:
     win = MainWindow(initial_file=wmd_path, mode=mode)
     win.show()
     return app.exec()
+
+
+def _run_gui(wmd_path: Path | None, mode: RangeMode = "compat") -> int:
+    return _run_qt_gui(wmd_path, mode=mode)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -151,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlg.add_argument("--strip-prefix", action="store_true")
     p_dlg.add_argument("--out", default=None)
 
-    p_gui = sub.add_parser("gui", help="Launch PySide6 GUI")
+    p_gui = sub.add_parser("gui", help="Launch PySide6 desktop GUI")
     p_gui.add_argument("wmd", nargs="?", default=None, help="Optional .wmd file to load")
     p_gui.add_argument("--mode", choices=("compat", "full"), default="compat")
     return parser
@@ -173,5 +177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ns.command == "datalog":
         return _run_datalog(ns)
     if ns.command == "gui":
-        return _run_gui(Path(ns.wmd) if ns.wmd else None, mode=ns.mode)
+        return _run_gui(
+            Path(ns.wmd) if ns.wmd else None,
+            mode=ns.mode,
+        )
     return 1

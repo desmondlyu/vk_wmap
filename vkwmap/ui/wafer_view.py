@@ -29,6 +29,7 @@ class WaferMapWidget(QAbstractScrollArea):
     """QPainter-based wafer grid widget replacing 32-bit MSFlexGrid ActiveX."""
 
     dieHovered = Signal(int, int, object)  # x, y, Die | None
+    dieSelected = Signal(int, int, object)  # x, y, Die | None
     dieActivated = Signal(object)  # Die
     binTypeChanged = Signal(object)  # BinType
     requestKeywordScan = Signal()
@@ -56,6 +57,7 @@ class WaferMapWidget(QAbstractScrollArea):
         self._drag_current_cell: tuple[int, int] | None = None
         self._drag_start_pos: QPoint | None = None
         self._is_dragging: bool = False
+        self._backdrop_color: QColor = QColor("#808080")
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -80,6 +82,14 @@ class WaferMapWidget(QAbstractScrollArea):
     @property
     def color_scheme(self) -> ColorScheme:
         return self._colors
+
+    @property
+    def selected_coord(self) -> tuple[int, int] | None:
+        return self._selected_coord
+
+    def set_backdrop_color(self, hex_color: str) -> None:
+        self._backdrop_color = QColor(hex_color)
+        self.viewport().update()
 
     def set_wafer_map(self, wm: WaferMap | None, *, keep_zoom: bool = False) -> None:
         self._wm = wm
@@ -315,7 +325,9 @@ class WaferMapWidget(QAbstractScrollArea):
                 g = self._wm.grid
                 x, y = g.xorg + cell[0], g.yorg + cell[1]
                 self._selected_coord = (x, y)
-                self.dieHovered.emit(x, y, self._wm.die_at(x, y))
+                die = self._wm.die_at(x, y)
+                self.dieHovered.emit(x, y, die)
+                self.dieSelected.emit(x, y, die)
                 self.viewport().update()
         super().mousePressEvent(event)
 
@@ -421,8 +433,7 @@ class WaferMapWidget(QAbstractScrollArea):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self.viewport())
         vp_rect = self.viewport().rect()
-        # Match original dark-gray MSFlexGrid backdrop (#808080)
-        painter.fillRect(vp_rect, QColor("#808080"))
+        painter.fillRect(vp_rect, self._backdrop_color)
 
         if self._wm is None:
             painter.setPen(QColor("#ffffff"))

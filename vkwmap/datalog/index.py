@@ -7,9 +7,13 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 
+from .keyword import KeywordQuery, extract_keyword_value
 from .locate import discover_all_site_datalogs, locate_site_datalog
+
+if TYPE_CHECKING:
+    from ..core.model import Die
 
 _TD_LINE_RE = re.compile(rb"^[TEFBG]:.{4}:.{4},.{4}:(\d{3}):", re.MULTILINE)
 
@@ -218,6 +222,7 @@ class DatalogStore:
         *,
         include_shot_headers: bool = False,
         strip_prefix: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> DatalogExtractResult:
         """Extract all datalog lines for `(sysdut, x, y, td=shot+1)` from site file."""
         t0 = time.perf_counter()
@@ -230,7 +235,7 @@ class DatalogStore:
 
         lines: list[str] = []
         byte_count = 0
-        if spans and idx.file_size > 0:
+        if spans and idx.file_size > 0 and not (cancel_check is not None and cancel_check()):
             if include_shot_headers:
                 g_pfx = f"G:----:----,----:{td:03d}:".encode("ascii")
                 b_pfx = f"B:----:----,----:{td:03d}:".encode("ascii")
@@ -243,11 +248,11 @@ class DatalogStore:
                     + b"|"
                     + re.escape(b_pfx)
                     + b"|"
+                    + re.escape(f_pfx)
+                    + b"|"
                     + re.escape(t_pfx)
                     + b"|"
                     + re.escape(e_pfx)
-                    + b"|"
-                    + re.escape(f_pfx)
                     + b")[^\r\n]*",
                     re.MULTILINE,
                 )
@@ -260,8 +265,14 @@ class DatalogStore:
             with idx.path.open("rb") as fh:
                 mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
                 try:
+                    cancelled = False
                     for st, en in spans:
-                        for m in pat.finditer(mm, st, en):
+                        if cancelled or (cancel_check is not None and cancel_check()):
+                            break
+                        for hit_idx, m in enumerate(pat.finditer(mm, st, en)):
+                            if cancel_check is not None and (hit_idx & 255) == 0 and cancel_check():
+                                cancelled = True
+                                break
                             raw = m.group(0)
                             byte_count += len(raw)
                             text = raw.decode("latin-1")
@@ -280,3 +291,122 @@ class DatalogStore:
             elapsed_sec=elapsed,
             byte_count=byte_count,
         )
+
+    def scan_keyword_wafer(
+        self,
+        dies: Iterable[Die],
+        query: KeywordQuery,
+        *,
+        include_shot_headers: bool = False,
+        strip_prefix: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> dict[tuple[int, int], str]:
+        """Scan site datalog files once per site via ``mmap.find`` for keyword values."""
+        if not query.keyword:
+            return {}
+        kw_bytes = query.keyword.encode("latin-1", errors="ignore")
+        if not kw_bytes:
+            return {}
+
+        target_dies = [d for d in dies if d.site > 0]
+        total = len(target_dies)
+        if total == 0:
+            return {}
+
+        by_site: dict[int, list[Die]] = {}
+        for d in target_dies:
+            by_site.setdefault(d.site, []).append(d)
+
+        results: dict[tuple[int, int], str] = {}
+        processed = 0
+        if progress_cb is not None:
+            progress_cb(0, total)
+
+        for site, site_dies in sorted(by_site.items()):
+            if cancel_check is not None and cancel_check():
+                break
+            try:
+                site_path = locate_site_datalog(self.search_dir, self.lot, site)
+            except FileNotFoundError:
+                processed += len(site_dies)
+                if progress_cb is not None:
+                    progress_cb(processed, total)
+                continue
+
+            die_map: dict[tuple[int, int, int, int], Die] = {}
+            td_pending: dict[int, set[tuple[int, int, int, int]]] = {}
+            for d in site_dies:
+                td = d.shot + 1
+                key = (d.sysdut, d.x, d.y, td)
+                die_map[key] = d
+                td_pending.setdefault(td, set()).add(key)
+
+            remaining = len(die_map)
+            size = site_path.stat().st_size
+            if size > 0 and remaining > 0:
+                with site_path.open("rb") as fh:
+                    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                    try:
+                        pos = 0
+                        hits = 0
+                        while pos < size and remaining > 0:
+                            if cancel_check is not None and (hits & 1023) == 0 and cancel_check():
+                                break
+                            hit = mm.find(kw_bytes, pos)
+                            if hit == -1:
+                                break
+                            hits += 1
+                            nl_prev = mm.rfind(b"\n", 0, hit)
+                            line_start = 0 if nl_prev == -1 else nl_prev + 1
+                            nl_next = mm.find(b"\n", hit)
+                            raw_end = size if nl_next == -1 else nl_next
+                            pos = size if nl_next == -1 else nl_next + 1
+                            if raw_end > line_start and mm[raw_end - 1] == 13:
+                                raw_end -= 1
+                            if raw_end - line_start < 21:
+                                continue
+                            raw = mm[line_start:raw_end]
+                            kind = raw[0]
+                            if kind not in (84, 69, 71, 66, 70):  # T, E, G, B, F
+                                continue
+                            if raw[1] != 58 or raw[6] != 58 or raw[11] != 44 or raw[16] != 58 or raw[20] != 58:
+                                continue
+                            try:
+                                td = int(raw[17:20])
+                            except ValueError:
+                                continue
+                            pending = td_pending.get(td)
+                            if not pending:
+                                continue
+                            if kind in (84, 69):
+                                try:
+                                    key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                                except ValueError:
+                                    continue
+                                if key not in pending:
+                                    continue
+                                text = raw.decode("latin-1")
+                                val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
+                                if val is not None:
+                                    d = die_map[key]
+                                    results[(d.x, d.y)] = val
+                                    pending.remove(key)
+                                    remaining -= 1
+                            elif include_shot_headers and raw[2:16] == b"----:----,----":
+                                text = raw.decode("latin-1")
+                                val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
+                                if val is not None:
+                                    for key in list(pending):
+                                        d = die_map[key]
+                                        results[(d.x, d.y)] = val
+                                    remaining -= len(pending)
+                                    pending.clear()
+                    finally:
+                        mm.close()
+
+            processed += len(site_dies)
+            if progress_cb is not None:
+                progress_cb(processed, total)
+
+        return results

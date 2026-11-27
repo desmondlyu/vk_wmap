@@ -15,16 +15,26 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.binspec import BinFilter
+from ..ui_common.theme import DARK_THEME, ThemeTokens
+from .qt_theme import build_qt_stylesheet, svg_qicon
 
 
 class BinFilterDialog(QDialog):
     """Input Box for Count (`match` / `not match`, e.g. `1-10,15,100`)."""
 
-    def __init__(self, bin_type_name: str, parent=None) -> None:
+    def __init__(
+        self,
+        bin_type_name: str,
+        *,
+        theme: ThemeTokens = DARK_THEME,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Input Box")
+        self.setWindowIcon(svg_qicon("count", theme=theme, size=20))
         self.resize(360, 150)
         self.bin_filter: BinFilter | None = None
+        self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f"{bin_type_name} :", self))

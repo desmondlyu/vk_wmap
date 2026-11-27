@@ -6,7 +6,7 @@ import fnmatch
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..parsers.t5830_wmd import read_wmd_header
+from ..ui_common.theme import DARK_THEME, ThemeTokens
+from .qt_theme import build_qt_stylesheet, svg_qicon
 
 _PATTERNS = ("*.wmd", "wm*.*", "rm*.*", "rb*.*")
 
@@ -29,16 +31,26 @@ _PATTERNS = ("*.wmd", "wm*.*", "rm*.*", "rb*.*")
 class WaferListDialog(QDialog):
     """Folder scanner showing available wafer map files (`CFileLoader`)."""
 
-    def __init__(self, initial_dir: Path | None = None, parent=None) -> None:
+    def __init__(
+        self,
+        initial_dir: Path | None = None,
+        *,
+        theme: ThemeTokens = DARK_THEME,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Wafers")
+        self.setWindowIcon(svg_qicon("wafers", theme=theme, size=20))
         self.resize(740, 420)
         self.selected_path: Path | None = None
+        self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
 
         top = QHBoxLayout()
         self.btn_path = QPushButton("&Path", self)
+        self.btn_path.setIcon(svg_qicon("path", theme=theme, size=16))
+        self.btn_path.setIconSize(QSize(16, 16))
         self.path_edit = QLineEdit(str(initial_dir) if initial_dir else "", self)
         top.addWidget(self.btn_path)
         top.addWidget(self.path_edit, 1)

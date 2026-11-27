@@ -1,15 +1,13 @@
-"""Datalog viewer dialog (`CDataLog`, Dialog 132)."""
+"""Datalog viewer dialog (`CDataLog`, Dialog 132) with SVG toolbar icons."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize
 from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -22,28 +20,34 @@ from PySide6.QtWidgets import (
 
 from ..core.model import Die
 from ..datalog.index import DatalogExtractResult
+from ..ui_common.theme import DARK_THEME, ThemeTokens
+from .qt_theme import build_qt_stylesheet, svg_qicon
 
 
 class DatalogDialog(QDialog):
-    """Single-die datalog viewer with Copy, Save, Find Next/Prev, Home/End."""
+    """Single-die datalog viewer matching VK_WMap.exe layout (no Orig headers toggle)."""
 
     def __init__(
         self,
         result: DatalogExtractResult,
         die: Die,
         *,
-        reextract_cb: Callable[[bool], DatalogExtractResult] | None = None,
+        theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._result = result
         self._die = die
-        self._reextract_cb = reextract_cb
+        self._theme = theme
 
         self.setWindowTitle(result.window_title())
-        self.resize(820, 620)
+        self.setWindowIcon(svg_qicon("export_html_log", theme=theme, size=20))
+        self.resize(900, 620)
+        self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
 
         self.editor = QPlainTextEdit(self)
         self.editor.setReadOnly(True)
@@ -53,17 +57,48 @@ class DatalogDialog(QDialog):
         layout.addWidget(self.editor, 1)
 
         controls = QHBoxLayout()
-        self.btn_copy = QPushButton("&Copy", self)
-        self.btn_save = QPushButton("&Save", self)
-        self.btn_exit = QPushButton("&Exit", self)
+        controls.setSpacing(6)
+        self.btn_copy = QPushButton("", self)
+        self.btn_copy.setToolTip("Copy text to clipboard (Alt+C)")
+        self.btn_save = QPushButton("", self)
+        self.btn_save.setToolTip("Save text to file (Alt+S)")
+        self.btn_exit = QPushButton("", self)
+        self.btn_exit.setToolTip("Exit (Alt+E)")
         self.search_edit = QLineEdit(self)
         self.search_edit.setPlaceholderText("Find text (Ctrl+F)...")
-        self.btn_next = QPushButton("Find &Next", self)
-        self.btn_prev = QPushButton("Find &Previous", self)
+        self.btn_next = QPushButton("", self)
+        self.btn_next.setToolTip("Find Next (F3)")
+        self.btn_prev = QPushButton("", self)
+        self.btn_prev.setToolTip("Find Previous (F2)")
         self.btn_home = QPushButton("Home", self)
+        self.btn_home.setToolTip("Go to Home of the text (Ctrl+Home)")
         self.btn_end = QPushButton("End", self)
-        self.chk_headers = QCheckBox("Orig headers", self)
-        self.chk_headers.setEnabled(reextract_cb is not None)
+        self.btn_end.setToolTip("Go to End of the text (Ctrl+End)")
+
+        icon_map = (
+            (self.btn_copy, "copy"),
+            (self.btn_save, "save"),
+            (self.btn_exit, "exit"),
+            (self.btn_next, "find_next"),
+            (self.btn_prev, "find_prev"),
+            (self.btn_home, "home"),
+            (self.btn_end, "end"),
+        )
+        for btn, icon_name in icon_map:
+            btn.setIcon(svg_qicon(icon_name, theme=theme, size=18))
+            btn.setIconSize(QSize(18, 18))
+
+        for btn in (self.btn_copy, self.btn_save, self.btn_exit, self.btn_next, self.btn_prev):
+            btn.setFixedSize(36, 34)
+        for btn in (self.btn_home, self.btn_end):
+            btn.setFixedSize(78, 24)
+            btn.setStyleSheet("padding: 1px 6px;")
+
+        nav_stack = QVBoxLayout()
+        nav_stack.setSpacing(2)
+        nav_stack.setContentsMargins(0, 0, 0, 0)
+        nav_stack.addWidget(self.btn_home)
+        nav_stack.addWidget(self.btn_end)
 
         controls.addWidget(self.btn_copy)
         controls.addWidget(self.btn_save)
@@ -71,9 +106,7 @@ class DatalogDialog(QDialog):
         controls.addWidget(self.search_edit, 1)
         controls.addWidget(self.btn_next)
         controls.addWidget(self.btn_prev)
-        controls.addWidget(self.btn_home)
-        controls.addWidget(self.btn_end)
-        controls.addWidget(self.chk_headers)
+        controls.addLayout(nav_stack)
         layout.addLayout(controls)
 
         self.btn_copy.clicked.connect(self._copy_all)
@@ -84,7 +117,6 @@ class DatalogDialog(QDialog):
         self.btn_home.clicked.connect(self.go_home)
         self.btn_end.clicked.connect(self.go_end)
         self.search_edit.returnPressed.connect(self.find_next)
-        self.chk_headers.toggled.connect(self._toggle_headers)
 
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("F3"), self, activated=self.find_next)
@@ -144,10 +176,3 @@ class DatalogDialog(QDialog):
         cursor = self.editor.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.editor.setTextCursor(cursor)
-
-    def _toggle_headers(self, checked: bool) -> None:
-        if self._reextract_cb is None:
-            return
-        self._result = self._reextract_cb(checked)
-        self.setWindowTitle(self._result.window_title())
-        self.editor.setPlainText(self._result.text)

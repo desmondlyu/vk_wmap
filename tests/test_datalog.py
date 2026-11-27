@@ -117,3 +117,58 @@ def test_optional_real_site1_datalog_parity(real_wmd_path: Path | None) -> None:
         expected = direct_scan_die(s1_file, die.sysdut, die.x, die.y, die.shot + 1)
         assert len(res.lines) > 0
         assert res.lines == expected
+
+
+def test_scan_keyword_wafer_parity_and_cancel(synthetic_wmd: Path) -> None:
+    raw_dir = synthetic_wmd.parent
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    dies = wm.visible_dies(require_bin=True)
+    store = DatalogStore(search_dir=raw_dir, lot=wm.lot)
+
+    for kw in ("Vread =", "INIT_VCC ="):
+        query = KeywordQuery(keyword=kw, mode="number")
+        expected: dict[tuple[int, int], str] = {}
+        for d in dies:
+            res = store.extract_die(
+                d.site,
+                d.sysdut,
+                d.x,
+                d.y,
+                d.shot,
+                include_shot_headers=True,
+                strip_prefix=True,
+            )
+            val = extract_keyword_value(res.lines, query)
+            if val is not None:
+                expected[(d.x, d.y)] = val
+
+        fast = store.scan_keyword_wafer(
+            dies,
+            query,
+            include_shot_headers=True,
+            strip_prefix=True,
+        )
+        assert len(fast) > 0
+        assert fast == expected
+
+    # Early cancellation stops without processing the wafer
+    cancelled = store.scan_keyword_wafer(
+        dies,
+        KeywordQuery(keyword="Vread =", mode="number"),
+        include_shot_headers=True,
+        strip_prefix=True,
+        cancel_check=lambda: True,
+    )
+    assert cancelled == {}
+
+    # extract_die also respects cancel_check
+    die0 = dies[0]
+    res_cancelled = store.extract_die(
+        die0.site,
+        die0.sysdut,
+        die0.x,
+        die0.y,
+        die0.shot,
+        cancel_check=lambda: True,
+    )
+    assert res_cancelled.lines == []
