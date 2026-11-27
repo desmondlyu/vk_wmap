@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local runtime config & acceptance artifacts
+VK_WMap.INI
+acceptance/
+
+# Local raw wafer maps, reports & datalogs
+*.wmd
+*.WMD
+*.csv
+*.CSV
+*.html
+*.htm
+BinSummary*.TXT
+BinSummary*.txt
+DATALOG_*.TXT
+DATALOG_*.txt
+*_S[0-9][0-9][0-9][0-9].txt
+
+# Agent, IDE, backups & env
+.agents/
+.gemini/
+.superpowers/
+docs/superpowers/
+.worktrees/
+.playwright-mcp/
+.codebase*
+backup*/
+backups/
+.vscode/
+.idea/
+.env
+.env.*
