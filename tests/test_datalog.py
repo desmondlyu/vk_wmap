@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from vkwmap.datalog.index import DatalogStore, SiteDatalogIndex, direct_scan_die
+from vkwmap.core.model import Die
+from vkwmap.datalog.index import (
+    DatalogStore,
+    SiteDatalogIndex,
+    _iter_chunked_matching_lines,
+    direct_scan_die,
+    locate_matching_line,
+)
 from vkwmap.datalog.keyword import KeywordQuery, extract_keyword_value
 from vkwmap.datalog.locate import MultipleDatalogFilesError, locate_site_datalog
 from vkwmap.parsers.registry import load_wafer_map
@@ -172,3 +180,231 @@ def test_scan_keyword_wafer_parity_and_cancel(synthetic_wmd: Path) -> None:
         cancel_check=lambda: True,
     )
     assert res_cancelled.lines == []
+
+
+def test_scan_keyword_lines_wafer_and_exact_line_locate(
+    synthetic_wmd: Path, tmp_path: Path
+) -> None:
+    raw_dir = synthetic_wmd.parent
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    dies = wm.visible_dies(require_bin=True)
+    store = DatalogStore(search_dir=raw_dir, lot=wm.lot)
+
+    # Case-insensitive wafer-wide line scan across all visible dies
+    prog_events: list[tuple[int, int, int]] = []
+    res = store.scan_keyword_lines_wafer(
+        dies,
+        "vread",
+        case_sensitive=False,
+        include_shot_headers=False,
+        progress_cb=lambda s, tot, found: prog_events.append((s, tot, found)),
+    )
+    assert res.cancelled is False
+    assert res.matched_die_count == len(dies)
+    assert len(res.matches) == len(dies)
+    assert prog_events[0] == (0, 2, 0)
+    assert prog_events[-1][0] == 2
+
+    # Case-sensitive miss when casing differs
+    res_cs = store.scan_keyword_lines_wafer(dies, "vread", case_sensitive=True)
+    assert res_cs.matches == []
+
+    # Shot header option captures B:INIT_VCC lines too
+    res_hdr = store.scan_keyword_lines_wafer(dies, "INIT_VCC", include_shot_headers=True)
+    assert len(res_hdr.matches) == len(dies)
+
+    # Duplicate line occ_index + exact line landing via extract_die_and_locate_line
+    dup_log = tmp_path / "DUP_S0001.txt"
+    dup_log.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:START",
+                "T:0001:0010,0020:001:STEP_OK val=1",
+                "T:0001:0010,0020:001:OTHER",
+                "T:0001:0010,0020:001:STEP_OK val=1",
+                "E:0001:0010,0020:001:DONE",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    from vkwmap.core.model import Die
+
+    dup_die = Die(x=10, y=20, bin=1, testresult=1, site=1, sitedut=1, sysdut=1, shot=0, order=0)
+    dup_store = DatalogStore(search_dir=tmp_path, lot="DUP")
+    dup_scan = dup_store.scan_keyword_lines_wafer([dup_die], "STEP_OK")
+    assert len(dup_scan.matches) == 2
+    assert [m.occ_index for m in dup_scan.matches] == [0, 1]
+
+    ext_res, line_no = dup_store.extract_die_and_locate_line(
+        dup_die.site,
+        dup_die.sysdut,
+        dup_die.x,
+        dup_die.y,
+        dup_die.shot,
+        target_text=dup_scan.matches[1].line_text,
+        target_kind=dup_scan.matches[1].kind,
+        occ_index=dup_scan.matches[1].occ_index,
+    )
+    assert line_no == 4
+    assert ext_res.lines[line_no - 1] == "STEP_OK val=1"
+
+    # Cancellation stops scan cleanly
+    res_cancel = store.scan_keyword_lines_wafer(dies, "Vread", cancel_check=lambda: True)
+    assert res_cancel.cancelled is True
+    assert res_cancel.matches == []
+
+    # Non-Latin-1 keywords are rejected cleanly (never partially stripped to ASCII)
+    res_non_latin = store.scan_keyword_lines_wafer(dies, "測試Vread")
+    assert res_non_latin.matches == []
+    assert res_non_latin.matched_die_count == 0
+    assert (
+        store.scan_keyword_wafer(dies, KeywordQuery(keyword="測試Vread", mode="line"))
+        == {}
+    )
+
+    # Exact max_matches boundary does not set truncated=True; overflowing by 1 does
+    res_exact_limit = dup_store.scan_keyword_lines_wafer([dup_die], "STEP_OK", max_matches=2)
+    assert len(res_exact_limit.matches) == 2
+    assert res_exact_limit.truncated is False
+
+    res_over_limit = dup_store.scan_keyword_lines_wafer([dup_die], "STEP_OK", max_matches=1)
+    assert len(res_over_limit.matches) == 1
+    assert res_over_limit.truncated is True
+
+    # Cross-kind duplicate line (identical body on G header and T line) locates exact kind
+    xkind_log = tmp_path / "XKIND_S0001.txt"
+    xkind_log.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:START",
+                "G:----:----,----:001:Device PowerDown!!",
+                "T:0001:0010,0020:001:STEP_1",
+                "T:0001:0010,0020:001:Device PowerDown!!",
+                "E:0001:0010,0020:001:DONE",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    xkind_store = DatalogStore(search_dir=tmp_path, lot="XKIND")
+    xkind_scan = xkind_store.scan_keyword_lines_wafer(
+        [dup_die], "PowerDown", include_shot_headers=True
+    )
+    assert [(m.kind, m.occ_index) for m in xkind_scan.matches] == [("G", 0), ("T", 0)]
+    t_match = xkind_scan.matches[1]
+    ext_xk = xkind_store.extract_die(
+        dup_die.site,
+        dup_die.sysdut,
+        dup_die.x,
+        dup_die.y,
+        dup_die.shot,
+        include_shot_headers=True,
+        strip_prefix=True,
+    )
+    assert ext_xk.line_kinds == ["G", "G", "T", "T", "E"]
+    assert (
+        locate_matching_line(
+            ext_xk.lines,
+            ext_xk.line_kinds,
+            t_match.line_text,
+            target_kind=t_match.kind,
+            occ_index=t_match.occ_index,
+        )
+        == 4
+    )
+
+
+def test_iter_chunked_matching_lines_edge_cases(tmp_path: Path) -> None:
+    log = tmp_path / "chunk_edge.txt"
+    lines = [
+        "G:----:----,----:001:HEADER_ALPHA",
+        "T:0001:0001,0001:001:CROSS_CHUNK_KEY_ONE\r",
+        "T:0001:0001,0001:001:NO_MATCH_LINE",
+        "T:0001:0001,0001:001:lowercase_key_end",
+    ]
+    # Mixed \r\n and \n, plus EOF without trailing newline
+    raw_bytes = (
+        lines[0].encode("ascii")
+        + b"\n"
+        + lines[1].encode("ascii")
+        + b"\n"
+        + lines[2].encode("ascii")
+        + b"\r\n"
+        + lines[3].encode("ascii")
+    )
+    log.write_bytes(raw_bytes)
+
+    def _ref(needle: bytes, case_sensitive: bool) -> list[tuple[int, bytes]]:
+        out: list[tuple[int, bytes]] = []
+        pat = None if case_sensitive else re.compile(re.escape(needle), re.IGNORECASE)
+        off = 0
+        for chunk in raw_bytes.splitlines(keepends=True):
+            line = chunk.rstrip(b"\r\n")
+            hit = (needle in line) if pat is None else (pat.search(line) is not None)
+            if hit:
+                out.append((off, line))
+            off += len(chunk)
+        return out
+
+    cs_got = list(_iter_chunked_matching_lines(log, b"KEY_", None, chunk_size=7))
+    assert cs_got == _ref(b"KEY_", True)
+
+    ci_pat = re.compile(re.escape(b"key_"), re.IGNORECASE)
+    ci_got = list(_iter_chunked_matching_lines(log, b"key_", ci_pat, chunk_size=7))
+    assert ci_got == _ref(b"key_", False)
+
+
+def test_scan_efa_wafer_wildcard_and_upward_hash_header(tmp_path: Path) -> None:
+    efa_log = tmp_path / "EFA_S0001.txt"
+    efa_log.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:############    1. Opens_Check test  ############",
+                "T:0001:0010,0020:001:PASS Opens Check",
+                "G:----:----,----:001:############  129. Status_Register_Write test  ############",
+                "T:0001:0010,0020:001:Fail Write Status Register 2 (D=0x0)",
+                "T:0002:0011,0020:001:Fail Write Status Register 2 (D=0x0)",
+                "T:0001:0010,0020:001:Fail Write Status Register 2 (D=0x0)",
+                "E:0001:0010,0020:001:DUT1 END",
+                "G:----:----,----:002:############   91. Margin_Read test  ############",
+                "T:0001:0012,0021:002:Fail Margin Read (Vcc=2600mV)",
+                "E:0001:0012,0021:002:DUT1 END",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    d1 = Die(x=10, y=20, bin=96, testresult=2, site=1, sitedut=1, sysdut=1, shot=0, order=0)
+    d2 = Die(x=11, y=20, bin=96, testresult=2, site=1, sitedut=2, sysdut=2, shot=0, order=1)
+    d3 = Die(x=12, y=21, bin=14, testresult=2, site=1, sitedut=1, sysdut=1, shot=1, order=2)
+    store = DatalogStore(search_dir=tmp_path, lot="EFA")
+
+    # Full target set across both shots
+    res_all = store.scan_efa_wafer([d1, d2, d3], "FAIL *")
+    assert res_all.cancelled is False
+    assert res_all.truncated is False
+    assert res_all.matched_die_count == 3
+    assert [(m.die.x, m.die.y, m.occ_index) for m in res_all.matches] == [
+        (10, 20, 0),
+        (10, 20, 1),
+        (11, 20, 0),
+        (12, 21, 0),
+    ]
+    assert res_all.matches[0].test_header == "############  129. Status_Register_Write test  ############"
+    assert res_all.matches[3].test_header == "############   91. Margin_Read test  ############"
+
+    # Subset of shots (span-bounded read: only shot 1 -> TD=2)
+    res_sub = store.scan_efa_wafer([d3], "FAIL *")
+    assert len(res_sub.matches) == 1
+    assert res_sub.matches[0].die.x == 12
+    assert "Margin_Read" in res_sub.matches[0].test_header
+
+    # Invalid patterns (wildcard-only or non-Latin-1) return empty cleanly
+    assert store.scan_efa_wafer([d1], "*").matches == []
+    assert store.scan_efa_wafer([d1], "測試FAIL").matches == []
+
+    # Exact max_matches boundary & cancel check
+    assert store.scan_efa_wafer([d1], "FAIL *", max_matches=2).truncated is False
+    assert store.scan_efa_wafer([d1], "FAIL *", max_matches=1).truncated is True
+    assert store.scan_efa_wafer([d1], "FAIL *", cancel_check=lambda: True).cancelled is True

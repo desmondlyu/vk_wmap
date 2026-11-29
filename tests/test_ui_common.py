@@ -41,6 +41,7 @@ def test_svg_icons_valid_xml_and_qt_qicon(monkeypatch) -> None:
         "exit",
         "close",
         "clear",
+        "search_fa",
         "find_next",
         "find_prev",
         "home",

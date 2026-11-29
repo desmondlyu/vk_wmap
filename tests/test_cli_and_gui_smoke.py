@@ -240,7 +240,27 @@ def test_gui_box_zoom_and_bin_numbers(synthetic_wmd: Path, tmp_path: Path, monke
     assert seen_fail_bg, "Expected fail white cell background (#ffffff)"
     assert seen_fail_fg, "Expected fail bin text (#ff00ff) rendered inside cell"
 
-    # 7. Theme toggle & SVG icons on MainWindow
+    # 7. Theme toggle, SVG icons, toolbar zoom placement, zero QScrollArea sidebar, pointSize>0 & keyPressEvent
+    from PySide6.QtWidgets import QScrollArea
+
+    assert win.font().pointSize() > 0
+    assert win.findChildren(QScrollArea) == []
+    assert win.btn_zoom_all.parentWidget() is win.btn_open.parentWidget()
+    assert win.btn_zoom_in.parentWidget() is win.btn_open.parentWidget()
+    assert win.btn_zoom_out.parentWidget() is win.btn_open.parentWidget()
+
+    for key_code in (
+        Qt.Key.Key_Plus,
+        Qt.Key.Key_Minus,
+        Qt.Key.Key_Asterisk,
+        Qt.Key.Key_multiply,
+        Qt.Key.Key_A,
+    ):
+        kev = QKeyEvent(QEvent.Type.KeyPress, key_code, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(wv, kev)
+        app.processEvents()
+    assert wv._fit_all is True
+
     for b in (
         win.btn_open,
         win.btn_wafers,
@@ -352,15 +372,17 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
     assert win.inspector_res_lbl.text() == "PASS"
     assert "Site 1" in win.inspector_site_lbl.text()
 
-    # Segmented grid mode buttons stay synced
+    # Grid Range Mode card removed from sidebar while Mode menu actions stay synced
+    assert not hasattr(win, "btn_mode_compat")
+    assert not hasattr(win, "btn_mode_full")
     win.set_mode("full")
-    assert win.btn_mode_full.isChecked() is True
-    assert win.btn_mode_compat.isChecked() is False
+    assert win.act_mode_full.isChecked() is True
+    assert win.act_mode_compat.isChecked() is False
     assert win.kpi_visible_val.text() == "27"
     win.set_mode("compat")
-    assert win.btn_mode_compat.isChecked() is True
+    assert win.act_mode_compat.isChecked() is True
 
-    # Toolbar SVG icons non-null
+    # Toolbar SVG icons non-null & HTML buttons/actions removed
     for btn in (
         win.btn_open,
         win.btn_wafers,
@@ -369,14 +391,16 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
         win.btn_bin_report,
         win.btn_bin_per_site,
         win.btn_export_csv,
-        win.btn_export_html,
-        win.btn_export_html_log,
         win.btn_keyword,
         win.btn_open_datalog,
         win.btn_repaint,
         win.btn_reset_colors,
     ):
         assert not btn.icon().isNull()
+    assert not hasattr(win, "btn_export_html")
+    assert not hasattr(win, "btn_export_html_log")
+    assert not hasattr(win, "action_export_html")
+    assert not hasattr(win, "action_export_html_log")
 
     # Color repaint & reset + Display Field combo
     win.wafer_view.color_scheme.set_bin_colors(1, bg="#00D4FF", fg="#000000")
@@ -399,7 +423,7 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
     assert Path(open_calls[0]).is_dir()
     assert win._wm is not None
 
-    # Continuous-scrollbar DatalogDialog handles 25,000 lines with vertical & horizontal scrollbars
+    # Continuous-scrollbar DatalogDialog handles 25,000 lines, minimize, multi-window & keyword match list
     huge_res = DatalogExtractResult(
         sysdut=die.sysdut,
         x=die.x,
@@ -410,11 +434,158 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
         elapsed_sec=0.05,
         byte_count=250000,
     )
-    dlg = DatalogDialog(huge_res, die, theme=win._theme, parent=win)
+    dlg = DatalogDialog(huge_res, die, theme=win._theme, parent=None)
     assert dlg.editor.document().blockCount() == 25000
-    assert dlg.verticalScrollBar() if hasattr(dlg, "verticalScrollBar") else dlg.editor.verticalScrollBar() is not None
+    assert dlg.editor.verticalScrollBar() is not None
     assert (dlg.windowFlags() & Qt.WindowType.WindowCloseButtonHint) == Qt.WindowType.WindowCloseButtonHint
+    assert (dlg.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint) == Qt.WindowType.WindowMinimizeButtonHint
+    assert (dlg.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint) == Qt.WindowType.WindowMaximizeButtonHint
+    assert not dlg.btn_search_lines.icon().isNull()
+
+    # Single-die keyword matches dialog + click jumps to line & sets selection highlight
+    dlg.search_edit.setText("line 1234")
+    matches_dlg = dlg.open_keyword_matches()
+    assert matches_dlg is not None
+    assert matches_dlg.model.rowCount() >= 1
+    target_ln = matches_dlg.model.line_no_at(0)
+    assert target_ln == 1235
+    matches_dlg.lineSelected.emit(target_ln)
+    app.processEvents()
+    assert dlg.editor.textCursor().blockNumber() == 1234
+    assert len(dlg.editor.extraSelections()) == 1
+    matches_dlg.close()
+
+    # Empty search box opens KeywordFAPromptDialog and populates search_edit
+    from vkwmap.ui.keyword_fa_dialogs import KeywordFAPromptDialog
+
+    dlg.search_edit.clear()
+    monkeypatch.setattr(
+        KeywordFAPromptDialog,
+        "exec",
+        lambda self: (setattr(self, "keyword", "line 10"), 1)[1],
+    )
+    prompted_matches = dlg.open_keyword_matches()
+    assert prompted_matches is not None
+    assert dlg.search_edit.text() == "line 10"
+    assert prompted_matches.model.rowCount() >= 1
+    prompted_matches.close()
     dlg.close()
+    monkeypatch.undo()
+
+    # Multi-window DatalogDialog with minimize support + restore existing (preserving maximized)
+    die2 = win._wm.die_at(21, 20)
+    assert die2 is not None
+    d1 = win.open_datalog_for_die(die)
+    assert d1 is not None
+    d1.showMinimized()
+    app.processEvents()
+    assert d1.isMinimized() is True
+    d2 = win.open_datalog_for_die(die2)
+    assert d2 is not None and d2 is not d1
+    assert len(win._datalog_dialogs) == 2
+    d1_restored = win.open_datalog_for_die(die, jump_line=2)
+    assert d1_restored is d1
+    assert d1.isMinimized() is False
+    assert d1.editor.textCursor().blockNumber() == 1
+
+    d2.showMaximized()
+    app.processEvents()
+    d2_was_max = d2.isMaximized()
+    d2.showMinimized()
+    app.processEvents()
+    win.open_datalog_for_die(die2)
+    app.processEvents()
+    assert d2.isMinimized() is False
+    if d2_was_max:
+        assert d2.isMaximized() is True
+
+    # Keyword FA button + Functions menu action + Site/Bin filter scope + WaferKeywordFAResultsDialog
+    assert not win.btn_keyword_fa.icon().isNull()
+    func_actions = [a.text() for m in win.menuBar().actions() if m.menu() is not None for a in m.menu().actions()]
+    assert "Keyword &FA" in func_actions
+    assert "&HTML map" not in func_actions
+    assert "HTML map &w/Log" not in func_actions
+
+    from vkwmap.ui.keyword_fa_dialogs import (
+        CenteredProgressDialog,
+        WaferKeywordFAResultsDialog,
+        filter_dies_by_site_and_bin,
+    )
+
+    all_vis = win._wm.visible_dies(require_bin=True)
+    site1_only = filter_dies_by_site_and_bin(all_vis, sites=frozenset({1}))
+    assert site1_only and all(d.site == 1 for d in site1_only)
+    fail_bins_only = filter_dies_by_site_and_bin(all_vis, bins=frozenset({25, 96, 176}))
+    assert len(fail_bins_only) == 3
+    site1_fail = filter_dies_by_site_and_bin(all_vis, sites=frozenset({1}), bins=frozenset({96, 176}))
+    assert len(site1_fail) == 2
+
+    prompt_dlg = KeywordFAPromptDialog(
+        show_scope_filters=True,
+        available_dies=all_vis,
+        theme=win._theme,
+        parent=win,
+    )
+    assert prompt_dlg.site_dropdown is not None and prompt_dlg.site_dropdown.count() == 2
+    assert prompt_dlg.bin_dropdown is not None and prompt_dlg.bin_dropdown.count() >= 4
+    assert not hasattr(prompt_dlg, "chk_case")
+    assert not hasattr(prompt_dlg, "chk_headers")
+    # Real checkbox toggle on dropdown syncs text input and updates scope preview
+    prompt_dlg.site_dropdown._list.item(0).setCheckState(Qt.CheckState.Checked)
+    assert prompt_dlg.site_edit is not None and prompt_dlg.site_edit.text() == "1"
+    # Typing bin range spec reverse-syncs dropdown checkboxes and updates target preview
+    assert prompt_dlg.bin_edit is not None
+    prompt_dlg.bin_edit.setText("96,176")
+    assert prompt_dlg.bin_dropdown.checked_values() == [96, 176]
+    assert prompt_dlg.scope_lbl is not None and "2 dies across 1 site" in prompt_dlg.scope_lbl.text()
+    prompt_dlg.kw_edit.setText("Vread")
+    prompt_dlg._on_submit()
+    assert prompt_dlg.selected_sites == frozenset({1})
+    assert prompt_dlg.selected_bins == frozenset({96, 176})
+    assert "Site: 1" in prompt_dlg.scope_label and "Bin: 96,176" in prompt_dlg.scope_label
+    prompt_dlg.close()
+
+    prog_dlg = CenteredProgressDialog(
+        keyword="Vread", scope_label=prompt_dlg.scope_label, theme=win._theme, parent=win
+    )
+    prog_dlg.update_progress(1, 1, 2)
+    prog_dlg.mark_finished()
+    prog_dlg.close()
+
+    assert win._dlog_store is not None
+    scoped_dies = filter_dies_by_site_and_bin(
+        all_vis, sites=prompt_dlg.selected_sites, bins=prompt_dlg.selected_bins
+    )
+    fa_res = win._dlog_store.scan_keyword_lines_wafer(scoped_dies, "Vread")
+    assert len(fa_res.matches) == 2
+    assert all(m.die.site == 1 and m.die.bin in (96, 176) for m in fa_res.matches)
+    fa_dlg = WaferKeywordFAResultsDialog(
+        fa_res, scope_label=prompt_dlg.scope_label, theme=win._theme, parent=None
+    )
+    assert [
+        fa_dlg.model.headerData(c, Qt.Orientation.Horizontal) for c in range(5)
+    ] == ["X, Y", "Bin", "Site", "Shot", "Matched Line"]
+    win._fa_dialogs.append(fa_dlg)
+    fa_dlg.show()
+    app.processEvents()
+    assert fa_dlg.model.rowCount() == len(fa_res.matches)
+    first_match = fa_dlg.model.match_at(0)
+    assert first_match is not None
+    win._on_fa_match_clicked(first_match)
+    app.processEvents()
+    opened_for_fa = win._datalog_dialogs.get(
+        (first_match.die.x, first_match.die.y, first_match.die.site, first_match.die.shot)
+    )
+    assert opened_for_fa is not None
+    assert "Vread" in opened_for_fa.editor.textCursor().block().text()
+    assert opened_for_fa.editor.textCursor().blockNumber() + 1 == opened_for_fa.locate_match_line(
+        first_match.line_text, first_match.occ_index, target_kind=first_match.kind
+    )
+
+    d1_destroyed: list[bool] = []
+    fa_destroyed: list[bool] = []
+    d1.destroyed.connect(lambda: d1_destroyed.append(True))
+    fa_dlg.destroyed.connect(lambda: fa_destroyed.append(True))
 
     # Other dialogs construct cleanly with native close button & icons
     for d in (
@@ -428,11 +599,17 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
         assert not d.windowIcon().isNull()
         d.close()
 
-    # Window close sets cancellation flags cleanly
+    # Window close closes tracked datalog/FA dialogs and schedules deletion
     assert win._is_cancelled() is False
     win.close()
+    assert d1.isVisible() is False
+    assert fa_dlg.isVisible() is False
     app.processEvents()
     assert win._is_cancelled() is True
+    assert len(win._datalog_dialogs) == 0
+    assert len(win._fa_dialogs) == 0
+    assert d1_destroyed == [True]
+    assert fa_destroyed == [True]
 
     # write_html_map_with_log skips writing output when cancelled
     cancelled_html = tmp_path / "cancelled_map.html"
@@ -444,3 +621,387 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
     )
     assert res_html is None
     assert not cancelled_html.exists()
+
+
+def test_keyword_fa_and_keyword_scan_no_modal_freeze_and_cancel(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify CenteredProgressDialog dismisses cleanly and workers run off main thread."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    import threading
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from vkwmap.ui.keyword_fa_dialogs import (
+        CenteredProgressDialog,
+        KeywordFAPromptDialog,
+        WaferKeywordFAResultsDialog,
+    )
+    from vkwmap.ui.keyword_dialog import KeywordDialog
+    from vkwmap.datalog.keyword import KeywordQuery
+    from vkwmap.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(synthetic_wmd)
+    win.show()
+    app.processEvents()
+
+    # 1. Keyword FA complete flow inside real Qt event loop (must dismiss & delete progress modal)
+    monkeypatch.setattr(KeywordFAPromptDialog, "exec", lambda self: (setattr(self, "keyword", "Vread"), 1)[1])
+    win.action_keyword_fa()
+    assert win._progress_dlg is not None
+    prog_destroyed: list[bool] = []
+    win._progress_dlg.destroyed.connect(lambda: prog_destroyed.append(True))
+
+    loop1 = QEventLoop()
+
+    def _poll_fa_done() -> None:
+        if not win._busy and win._fa_dialogs:
+            loop1.quit()
+
+    poll = QTimer()
+    poll.setInterval(20)
+    poll.timeout.connect(_poll_fa_done)
+    poll.start()
+    QTimer.singleShot(5000, loop1.quit)
+    loop1.exec()
+    poll.stop()
+    app.processEvents()
+
+    assert win._busy is False
+    assert win._progress_dlg is None
+    assert prog_destroyed == [True]
+    assert QApplication.activeModalWidget() is None
+    assert len(win._fa_dialogs) == 1
+    assert isinstance(win._fa_dialogs[0], WaferKeywordFAResultsDialog)
+    assert win._fa_dialogs[0].model.rowCount() == 25
+
+    # 2. Cancelling CenteredProgressDialog mid-scan cleans up cleanly and dismisses modal
+    cancel_prog = CenteredProgressDialog(keyword="Vread", theme=win._theme, parent=win)
+    cancel_hits: list[bool] = []
+    cancel_prog.cancelRequested.connect(lambda: cancel_hits.append(True))
+    cancel_prog.show()
+    app.processEvents()
+    cancel_prog.reject()
+    assert cancel_hits == [True]
+    cancel_prog.mark_finished()
+    cancel_prog.close()
+    app.processEvents()
+    assert cancel_prog.isVisible() is False
+
+    # 3. Classic Keyword in datalog worker completes cleanly on Qt loop without modal lock
+    info_msgs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(lambda _p, _t, msg: info_msgs.append(msg)),
+    )
+    monkeypatch.setattr(
+        KeywordDialog,
+        "exec",
+        lambda self: (setattr(self, "query", KeywordQuery(keyword="Vread =", mode="number")), 1)[1],
+    )
+    win.action_keyword_in_datalog()
+
+    loop2 = QEventLoop()
+
+    def _poll_kw_done() -> None:
+        if not win._busy and info_msgs:
+            loop2.quit()
+
+    poll2 = QTimer()
+    poll2.setInterval(20)
+    poll2.timeout.connect(_poll_kw_done)
+    poll2.start()
+    QTimer.singleShot(5000, loop2.quit)
+    loop2.exec()
+    poll2.stop()
+
+    assert win._busy is False
+    assert threading.current_thread() is threading.main_thread()
+    assert len(info_msgs) == 1 and "25 / 25" in info_msgs[0]
+
+    win.close()
+    app.processEvents()
+
+
+def test_d1_cross_kind_open_window_d2_cleanup_stale_cancel_and_esc(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Regression tests for D1 (cross-kind locate on open dialog), D2 (deleteLater), stale cancel flag, and Esc."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.datalog.index import DatalogStore
+    from vkwmap.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(synthetic_wmd)
+    win.show()
+    app.processEvents()
+
+    assert win._wm is not None
+    die = win._wm.die_at(20, 20)
+    die2 = win._wm.die_at(21, 20)
+    assert die is not None and die2 is not None
+
+    # Replace site 1 log with identical text across G and T lines (D1 reproduction)
+    custom_dir = tmp_path / "xkind_site"
+    custom_dir.mkdir()
+    site1_log = custom_dir / f"{win._wm.lot}_Wafer01_20260101_S{die.site:04d}.txt"
+    td = die.shot + 1
+    td2 = die2.shot + 1
+    site1_log.write_text(
+        "\n".join(
+            [
+                f"G:----:----,----:{td:03d}:START_SHOT",
+                f"G:----:----,----:{td:03d}:Device PowerDown!!",
+                f"T:{die.sysdut:04d}:{die.x:04d},{die.y:04d}:{td:03d}:STEP_A",
+                f"T:{die.sysdut:04d}:{die.x:04d},{die.y:04d}:{td:03d}:Device PowerDown!!",
+                f"T:{die.sysdut:04d}:{die.x:04d},{die.y:04d}:{td:03d}:STEP_B",
+                f"T:{die.sysdut:04d}:{die.x:04d},{die.y:04d}:{td:03d}:Device PowerDown!!",
+                f"E:{die.sysdut:04d}:{die.x:04d},{die.y:04d}:{td:03d}:DONE",
+                f"G:----:----,----:{td2:03d}:SHOT_OTHER",
+                f"T:{die2.sysdut:04d}:{die2.x:04d},{die2.y:04d}:{td2:03d}:Vread = 1.80V",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    win._dlog_store = DatalogStore(search_dir=custom_dir, lot=win._wm.lot)
+
+    scan_res = win._dlog_store.scan_keyword_lines_wafer(
+        [die], "PowerDown", include_shot_headers=True
+    )
+    assert [(m.kind, m.occ_index) for m in scan_res.matches] == [("G", 0), ("T", 0), ("T", 1)]
+    g_match, t_match_0, t_match_1 = scan_res.matches
+
+    # 1. Click T match (occ_index=0) when DatalogDialog is not yet open -> line 4 (block 3)
+    win._on_fa_match_clicked(t_match_0)
+    app.processEvents()
+    key = (die.x, die.y, die.site, die.shot)
+    dlg = win._datalog_dialogs[key]
+    assert dlg.editor.textCursor().blockNumber() == 3
+
+    # 2. Click same T match again while DatalogDialog is ALREADY open -> must stay line 4 (block 3, NOT G line 2)
+    win._on_fa_match_clicked(t_match_0)
+    app.processEvents()
+    assert win._datalog_dialogs[key] is dlg
+    assert dlg.editor.textCursor().blockNumber() == 3
+
+    # 3. Click G match -> line 2 (block 1); click second T match -> line 6 (block 5)
+    win._on_fa_match_clicked(g_match)
+    assert dlg.editor.textCursor().blockNumber() == 1
+    win._on_fa_match_clicked(t_match_1)
+    assert dlg.editor.textCursor().blockNumber() == 5
+
+    # 4. Stale cancel flag must not make open_datalog_for_die extract empty lines
+    win.action_cancel_task()
+    dlg2 = win.open_datalog_for_die(die2)
+    assert dlg2 is not None
+    assert len(dlg2._result.lines) >= 2
+
+    # 5. Pressing Esc (reject) on DatalogDialog emits closed, removes tracking, closes child match dialogs, and deletes
+    child_matches = dlg.open_keyword_matches("PowerDown")
+    assert child_matches is not None
+    child_destroyed: list[bool] = []
+    dlg_destroyed: list[bool] = []
+    child_matches.destroyed.connect(lambda: child_destroyed.append(True))
+    dlg.destroyed.connect(lambda: dlg_destroyed.append(True))
+    dlg.reject()
+    app.processEvents()
+    assert key not in win._datalog_dialogs
+    assert child_destroyed == [True]
+    assert dlg_destroyed == [True]
+
+    win.close()
+    app.processEvents()
+
+
+def test_bin_histogram_and_per_site_heatmap_dialogs(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Bin Histogram and Per-Site Heatmap dialogs render, filter, sort, and wire cleanly."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.core.model import BinType
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui.report_charts import BinHistogramDialog, PerSiteHeatmapDialog
+    from vkwmap.ui_common.theme import LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+
+    # 1. BinHistogramDialog (dark & light themes, sorting, log scale, fail-only filter, hover)
+    hist_dlg = BinHistogramDialog(wm, BinType.DATA_BIN, theme=LIGHT_THEME)
+    assert hist_dlg.windowTitle() == "Categories — Bin Histogram"
+    hist_dlg.show()
+    app.processEvents()
+    all_cnt = len(hist_dlg.canvas._items)
+    assert all_cnt >= 4
+    hist_dlg.sort_combo.setCurrentIndex(1)  # Count ↓ (Pareto)
+    app.processEvents()
+    pareto_counts = [it[1] for it in hist_dlg.canvas._items]
+    assert pareto_counts == sorted(pareto_counts, reverse=True)
+    hist_dlg.scale_combo.setCurrentIndex(1)  # Log
+    app.processEvents()
+    hist_dlg.filter_combo.setCurrentIndex(1)  # Fail Only
+    app.processEvents()
+    assert 0 < len(hist_dlg.canvas._items) < all_cnt
+    assert all(not it[3] for it in hist_dlg.canvas._items)
+    rects = hist_dlg.canvas._bar_rects()
+    assert rects
+    hit = hist_dlg.canvas.bar_at_pos(QPoint(int(rects[0][0].center().x()), int(rects[0][0].center().y())))
+    assert hit is not None
+    pix_hist = hist_dlg.canvas.render_to_pixmap()
+    assert not pix_hist.isNull()
+    hist_dlg.close()
+    app.processEvents()
+
+    # 2. PerSiteHeatmapDialog (per-bin vs global, count vs site %, fail-only filter, hover)
+    hm_dlg = PerSiteHeatmapDialog(wm, BinType.DATA_BIN, theme=LIGHT_THEME)
+    assert hm_dlg.windowTitle() == "Categories - Bin Summary per Site (Heatmap)"
+    hm_dlg.show()
+    app.processEvents()
+    all_hm_bins = len(hm_dlg.canvas._bins)
+    assert hm_dlg._matrix.sites == [1, 2]
+    hm_dlg.scale_combo.setCurrentIndex(1)  # Global
+    hm_dlg.display_combo.setCurrentIndex(1)  # Site %
+    hm_dlg.filter_combo.setCurrentIndex(1)  # Fail Only
+    app.processEvents()
+    assert 0 < len(hm_dlg.canvas._bins) < all_hm_bins
+    assert all(b not in hm_dlg._matrix.pass_bins for b in hm_dlg.canvas._bins)
+    c = hm_dlg.canvas
+    cell_center = QPoint(
+        c.PAD + c.HEADER_W + c.CELL_W // 2,
+        c.PAD + c.HEADER_H + c.CELL_H // 2,
+    )
+    assert c.cell_at_pos(cell_center) == (0, 0)
+    pix_hm = c.render_to_pixmap()
+    assert not pix_hm.isNull()
+    hm_dlg.close()
+    app.processEvents()
+
+    # 3. MainWindow actions wire to BinHistogramDialog and PerSiteHeatmapDialog (not ReportDialog)
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(synthetic_wmd)
+    opened: list[str] = []
+    monkeypatch.setattr(BinHistogramDialog, "exec", lambda self: (opened.append(self.windowTitle()), 1)[1])
+    monkeypatch.setattr(PerSiteHeatmapDialog, "exec", lambda self: (opened.append(self.windowTitle()), 1)[1])
+    win.action_bin_report()
+    win.action_bin_report_site()
+    assert opened == [
+        "Categories — Bin Histogram",
+        "Categories - Bin Summary per Site (Heatmap)",
+    ]
+    win.close()
+    app.processEvents()
+
+
+def test_efa_by_cat_site_card_and_results_dialog(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify right-side EFA by Cat/Site card, wildcard 'FAIL *' + upward #### header, and line jump."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEventLoop, QTimer, Qt
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.datalog.index import DatalogStore
+    from vkwmap.ui.keyword_fa_dialogs import EfaResultsDialog
+    from vkwmap.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(synthetic_wmd)
+    win.show()
+    app.processEvents()
+
+    assert win._wm is not None
+    assert win.efa_kw_edit.text() == "FAIL *"
+    assert win.efa_bin_dropdown.count() >= 4
+    assert win.efa_site_dropdown.count() == 2
+
+    die96 = next(d for d in win._wm.visible_dies(require_bin=True) if d.bin == 96 and d.site == 1)
+    td = die96.shot + 1
+    custom_dir = tmp_path / "efa_site"
+    custom_dir.mkdir()
+    site_log = custom_dir / f"{win._wm.lot}_Wafer01_20260101_S{die96.site:04d}.txt"
+    site_log.write_text(
+        "\n".join(
+            [
+                f"G:----:----,----:{td:03d}:############    1. Opens_Check test  ############",
+                f"T:{die96.sysdut:04d}:{die96.x:04d},{die96.y:04d}:{td:03d}:PASS Opens",
+                f"G:----:----,----:{td:03d}:############  129. Status_Register_Write test  ############",
+                f"T:{die96.sysdut:04d}:{die96.x:04d},{die96.y:04d}:{td:03d}:Fail Write Status Register 2 (D=0x0)",
+                f"E:{die96.sysdut:04d}:{die96.x:04d},{die96.y:04d}:{td:03d}:DONE",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    win._dlog_store = DatalogStore(search_dir=custom_dir, lot=win._wm.lot)
+
+    # Select Cat/Bin 96 & Site 1 via text input (syncs dropdown + preview)
+    win.efa_bin_edit.setText("96")
+    win.efa_site_edit.setText("1")
+    app.processEvents()
+    assert win.efa_bin_dropdown.checked_values() == [96]
+    assert win.efa_site_dropdown.checked_values() == [1]
+    assert "1 dies across 1 site" in win.efa_scope_lbl.text()
+
+    win.action_efa_by_cat_site()
+    assert win._progress_dlg is not None
+    prog_destroyed: list[bool] = []
+    win._progress_dlg.destroyed.connect(lambda: prog_destroyed.append(True))
+
+    loop = QEventLoop()
+
+    def _poll_done() -> None:
+        if not win._busy and win._fa_dialogs:
+            loop.quit()
+
+    timer = QTimer()
+    timer.setInterval(20)
+    timer.timeout.connect(_poll_done)
+    timer.start()
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    timer.stop()
+    app.processEvents()
+
+    assert win._busy is False
+    assert win._progress_dlg is None
+    assert prog_destroyed == [True]
+    assert QApplication.activeModalWidget() is None
+    assert len(win._fa_dialogs) == 1
+    efa_dlg = win._fa_dialogs[0]
+    assert isinstance(efa_dlg, EfaResultsDialog)
+    assert [
+        efa_dlg.model.headerData(c, Qt.Orientation.Horizontal) for c in range(6)
+    ] == ["X, Y", "Bin", "Site", "Shot", "Test Header (####)", "Matched Line"]
+    assert efa_dlg.model.rowCount() == 1
+    hit = efa_dlg.model.match_at(0)
+    assert hit is not None
+    assert hit.test_header == "############  129. Status_Register_Write test  ############"
+    assert hit.line_text == "Fail Write Status Register 2 (D=0x0)"
+
+    # Click twice (new window + already open) -> both land on exact line 4 (block 3)
+    win._on_fa_match_clicked(hit)
+    app.processEvents()
+    dlog_dlg = win._datalog_dialogs[(die96.x, die96.y, die96.site, die96.shot)]
+    assert dlog_dlg.editor.textCursor().blockNumber() == 3
+    win._on_fa_match_clicked(hit)
+    app.processEvents()
+    assert dlog_dlg.editor.textCursor().blockNumber() == 3
+
+    win.close()
+    app.processEvents()

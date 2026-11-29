@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -11,35 +12,49 @@ from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QDragEnterEvent, Q
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.binspec import parse_bin_spec
 from ..core.model import BinType, Die, RangeMode, WaferMap
-from ..datalog.index import DatalogStore
+from ..datalog.index import (
+    DatalogStore,
+    EfaLineMatch,
+    KeywordLineMatch,
+    WaferEfaScanResult,
+    WaferKeywordScanResult,
+    compile_wildcard_bytes,
+)
 from ..parsers.registry import load_wafer_map
-from ..reports.bin_per_site import render_bin_per_site
-from ..reports.bin_summary import render_bin_summary
 from ..reports.csv_export import write_csv_map
-from ..reports.html_export import write_html_map, write_html_map_with_log
-from ..reports.naming import default_csv_name, default_html_name
+from ..reports.naming import default_csv_name
 from ..settings import AppSettings
 from ..ui_common.theme import DARK_THEME, LIGHT_THEME, ThemeTokens, compute_wafer_kpis
 from .bin_filter import BinFilterDialog
 from .color_repaint_dialog import ColorRepaintDialog
 from .datalog_view import DatalogDialog
 from .keyword_dialog import KeywordDialog
+from .keyword_fa_dialogs import (
+    CenteredProgressDialog,
+    EfaResultsDialog,
+    KeywordFAPromptDialog,
+    WaferKeywordFAResultsDialog,
+    _MultiSelectDropdown,
+    filter_dies_by_site_and_bin,
+)
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
-from .report_dialog import ReportDialog
+from .report_charts import BinHistogramDialog, PerSiteHeatmapDialog
 from .wafer_list import WaferListDialog
 from .wafer_view import WaferMapWidget
 
@@ -48,6 +63,14 @@ class _TaskSignals(QObject):
     """Cross-thread signals for non-blocking datalog/export workers."""
 
     progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
+
+
+class _FATaskSignals(QObject):
+    """Cross-thread signals for site-level Keyword FA scanning."""
+
+    progress = Signal(int, int, int)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -70,6 +93,15 @@ class MainWindow(QMainWindow):
         self._active_worker: threading.Thread | None = None
         self._busy = False
         self._inspected_coord: tuple[int, int] | None = None
+        self._datalog_dialogs: dict[tuple[int, int, int, int], DatalogDialog] = {}
+        self._fa_dialogs: list[QDialog] = []
+        self._last_fa_keyword: str = ""
+        self._last_fa_site_spec: str = ""
+        self._last_fa_bin_spec: str = ""
+        self._efa_syncing = False
+        self._efa_pair_counts: Counter[tuple[int, int | None]] = Counter()
+        self._efa_visible_dies: list[Die] = []
+        self._progress_dlg: CenteredProgressDialog | None = None
 
         self.setWindowTitle("VK_WMap — ATE Wafer Analysis")
         self.resize(1180, 720)
@@ -86,8 +118,11 @@ class MainWindow(QMainWindow):
         if initial_file is not None:
             self.open_file(initial_file)
 
+    def _is_shutting_down(self) -> bool:
+        return self._closing or self._shutdown_event.is_set()
+
     def _is_cancelled(self) -> bool:
-        return self._closing or self._shutdown_event.is_set() or self._task_cancel_event.is_set()
+        return self._is_shutting_down() or self._task_cancel_event.is_set()
 
     def _make_btn(
         self,
@@ -144,8 +179,8 @@ class MainWindow(QMainWindow):
         card = QFrame(parent)
         card.setObjectName("sideCard")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(10, 9, 10, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(10, 7, 10, 8)
+        lay.setSpacing(5)
         hdr = QLabel(title, card)
         hdr.setObjectName("cardTitle")
         lay.addWidget(hdr)
@@ -233,24 +268,59 @@ class MainWindow(QMainWindow):
         divider.setObjectName("toolbarDivider")
         divider.setFixedSize(1, 22)
 
+        self.btn_zoom_all = self._make_btn(
+            "*",
+            "zoom_all",
+            toolbar,
+            lambda: self.wafer_view.zoom_all(),
+            tooltip="Show All (*)",
+        )
+        self.btn_zoom_in = self._make_btn(
+            "+",
+            "zoom_in",
+            toolbar,
+            lambda: self.wafer_view.zoom_in(),
+            tooltip="Zoom In (+)",
+        )
+        self.btn_zoom_out = self._make_btn(
+            "-",
+            "zoom_out",
+            toolbar,
+            lambda: self.wafer_view.zoom_out(),
+            tooltip="Zoom Out (-)",
+        )
+
+        divider2 = QFrame(toolbar)
+        divider2.setObjectName("toolbarDivider")
+        divider2.setFixedSize(1, 22)
+
         self.btn_count = self._make_btn("Count", "count", toolbar, self.action_count)
         self.btn_bin_report = self._make_btn(
-            "Bin Report", "bin_report", toolbar, self.action_bin_report
+            "Bin Report",
+            "bin_report",
+            toolbar,
+            self.action_bin_report,
+            tooltip="Show Bin Summary Histogram",
         )
         self.btn_bin_per_site = self._make_btn(
-            "Per Site", "bin_per_site", toolbar, self.action_bin_report_site
+            "Per Site",
+            "bin_per_site",
+            toolbar,
+            self.action_bin_report_site,
+            tooltip="Show Bin Summary per Site Heatmap",
         )
         self.btn_export_csv = self._make_btn(
             "CSV", "export_csv", toolbar, self.action_export_csv
         )
-        self.btn_export_html = self._make_btn(
-            "HTML", "export_html", toolbar, self.action_export_html
-        )
-        self.btn_export_html_log = self._make_btn(
-            "HTML w/Log", "export_html_log", toolbar, self.action_export_html_log
-        )
         self.btn_keyword = self._make_btn(
             "Keyword", "keyword", toolbar, self.action_keyword_in_datalog
+        )
+        self.btn_keyword_fa = self._make_btn(
+            "Keyword FA",
+            "search_fa",
+            toolbar,
+            self.action_keyword_fa,
+            tooltip="Search keyword across all dies & list matching lines",
         )
 
         for w in (
@@ -258,21 +328,27 @@ class MainWindow(QMainWindow):
             self.btn_wafers,
             self.btn_reload,
             divider,
+            self.btn_zoom_all,
+            self.btn_zoom_in,
+            self.btn_zoom_out,
+            divider2,
             self.btn_count,
             self.btn_bin_report,
             self.btn_bin_per_site,
             self.btn_export_csv,
-            self.btn_export_html,
-            self.btn_export_html_log,
             self.btn_keyword,
+            self.btn_keyword_fa,
         ):
             if isinstance(w, QPushButton):
                 w.setFixedHeight(30)
             tb_lay.addWidget(w)
+        for zb in (self.btn_zoom_all, self.btn_zoom_in, self.btn_zoom_out):
+            zb.setMinimumWidth(0)
+            zb.setFixedWidth(44)
         tb_lay.addStretch(1)
         root.addWidget(toolbar)
 
-        # 3. Main Content Split (Wafer Canvas Left + 4-Card Inspector/Control Panel Right)
+        # 3. Main Content Split (Wafer Canvas Left + Non-Scrolling Side Panel Right)
         body_row = QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
@@ -299,53 +375,12 @@ class MainWindow(QMainWindow):
         right_panel = QFrame(central)
         right_panel.setObjectName("rightPanel")
         right_panel.setFixedWidth(276)
-        rp_outer = QVBoxLayout(right_panel)
-        rp_outer.setContentsMargins(0, 0, 0, 0)
-        rp_outer.setSpacing(0)
+        pv = QVBoxLayout(right_panel)
+        pv.setContentsMargins(8, 6, 8, 6)
+        pv.setSpacing(6)
+        scroll_body = right_panel
 
-        scroll = QScrollArea(right_panel)
-        scroll.setObjectName("rightScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_body = QWidget()
-        scroll_body.setObjectName("rightScrollBody")
-        pv = QVBoxLayout(scroll_body)
-        pv.setContentsMargins(8, 8, 8, 8)
-        pv.setSpacing(8)
-
-        # Card 1: Viewport Zoom
-        zoom_card, zoom_lay = self._make_side_card("VIEWPORT ZOOM", scroll_body)
-        zoom_btn_row = QHBoxLayout()
-        zoom_btn_row.setSpacing(6)
-        self.btn_zoom_all = self._make_btn(
-            "*", "zoom_all", zoom_card, self.wafer_view.zoom_all, tooltip="Show All (*)"
-        )
-        self.btn_zoom_in = self._make_btn(
-            "+", "zoom_in", zoom_card, self.wafer_view.zoom_in, tooltip="Zoom In (+)"
-        )
-        self.btn_zoom_out = self._make_btn(
-            "-", "zoom_out", zoom_card, self.wafer_view.zoom_out, tooltip="Zoom Out (-)"
-        )
-        for b in (self.btn_zoom_all, self.btn_zoom_in, self.btn_zoom_out):
-            b.setMinimumWidth(0)
-            b.setFixedHeight(30)
-            zoom_btn_row.addWidget(b, 1)
-        zoom_lay.addLayout(zoom_btn_row)
-
-        zoom_hint_row = QHBoxLayout()
-        zoom_hint_row.setSpacing(6)
-        self.zoom_hint_icon = QLabel(zoom_card)
-        self.zoom_hint_icon.setFixedSize(14, 14)
-        self.zoom_hint_icon.setStyleSheet("background: transparent;")
-        zoom_hint_lbl = QLabel("Drag box · Dbl-click datalog", zoom_card)
-        zoom_hint_lbl.setObjectName("inspectorKey")
-        zoom_hint_row.addWidget(self.zoom_hint_icon)
-        zoom_hint_row.addWidget(zoom_hint_lbl, 1)
-        zoom_lay.addLayout(zoom_hint_row)
-        pv.addWidget(zoom_card)
-
-        # Card 2: Die Inspector
+        # Card 1: Die Inspector
         insp_card, insp_lay = self._make_side_card("DIE INSPECTOR", scroll_body)
 
         def _kv_row(key_text: str, val_obj_name: str = "inspectorVal") -> QLabel:
@@ -383,27 +418,92 @@ class MainWindow(QMainWindow):
         insp_lay.addWidget(self.btn_open_datalog)
         pv.addWidget(insp_card)
 
-        # Card 3: Grid Range Mode
-        mode_card, mode_lay = self._make_side_card("GRID RANGE MODE", scroll_body)
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
-        self.btn_mode_compat = QPushButton("compat", mode_card)
-        self.btn_mode_full = QPushButton("full", mode_card)
-        for btn, mode_name in (
-            (self.btn_mode_compat, "compat"),
-            (self.btn_mode_full, "full"),
-        ):
-            btn.setCheckable(True)
-            btn.setProperty("segment", "true")
-            btn.setChecked(self._mode == mode_name)
-            btn.setMinimumWidth(0)
-            btn.setFixedHeight(30)
-            btn.clicked.connect(lambda _checked=False, m=mode_name: self.set_mode(m))
-            mode_row.addWidget(btn, 1)
-        mode_lay.addLayout(mode_row)
-        pv.addWidget(mode_card)
+        # Card 2.5: EFA by Cat / Site
+        efa_card, efa_lay = self._make_side_card("EFA BY CAT / SITE", scroll_body)
 
-        # Card 4: Display Field & Colors
+        efa_bin_row = QHBoxLayout()
+        efa_bin_row.setSpacing(4)
+        self.efa_bin_dropdown = _MultiSelectDropdown(
+            [], placeholder="Cat/Bin", button_width=90, theme=self._theme, parent=efa_card
+        )
+        self.efa_bin_edit = QLineEdit("", efa_card)
+        self.efa_bin_edit.setPlaceholderText("e.g. 14,96")
+        self.efa_bin_edit.setFixedHeight(28)
+        btn_clr_efa_bin = QPushButton("", efa_card)
+        btn_clr_efa_bin.setIcon(svg_qicon("clear", theme=self._theme, size=14))
+        btn_clr_efa_bin.setIconSize(QSize(14, 14))
+        btn_clr_efa_bin.setFixedSize(26, 28)
+        btn_clr_efa_bin.setToolTip("Clear Cat/Bin filter")
+        btn_clr_efa_bin.clicked.connect(self.efa_bin_edit.clear)
+        efa_bin_row.addWidget(self.efa_bin_dropdown)
+        efa_bin_row.addWidget(self.efa_bin_edit, 1)
+        efa_bin_row.addWidget(btn_clr_efa_bin)
+        efa_lay.addLayout(efa_bin_row)
+
+        efa_site_row = QHBoxLayout()
+        efa_site_row.setSpacing(4)
+        self.efa_site_dropdown = _MultiSelectDropdown(
+            [], placeholder="Site", button_width=90, theme=self._theme, parent=efa_card
+        )
+        self.efa_site_edit = QLineEdit("", efa_card)
+        self.efa_site_edit.setPlaceholderText("e.g. 1-4")
+        self.efa_site_edit.setFixedHeight(28)
+        btn_clr_efa_site = QPushButton("", efa_card)
+        btn_clr_efa_site.setIcon(svg_qicon("clear", theme=self._theme, size=14))
+        btn_clr_efa_site.setIconSize(QSize(14, 14))
+        btn_clr_efa_site.setFixedSize(26, 28)
+        btn_clr_efa_site.setToolTip("Clear Site filter")
+        btn_clr_efa_site.clicked.connect(self.efa_site_edit.clear)
+        efa_site_row.addWidget(self.efa_site_dropdown)
+        efa_site_row.addWidget(self.efa_site_edit, 1)
+        efa_site_row.addWidget(btn_clr_efa_site)
+        efa_lay.addLayout(efa_site_row)
+
+        efa_kw_row = QHBoxLayout()
+        efa_kw_row.setSpacing(6)
+        efa_kw_lbl = QLabel("Key:", efa_card)
+        efa_kw_lbl.setObjectName("inspectorKey")
+        self.efa_kw_edit = QLineEdit("FAIL *", efa_card)
+        self.efa_kw_edit.setPlaceholderText("FAIL *")
+        self.efa_kw_edit.setFixedHeight(28)
+        self.efa_kw_edit.setToolTip("Default 'FAIL *' (supports * wildcard) + upward #### header")
+        self.efa_kw_edit.returnPressed.connect(self.action_efa_by_cat_site)
+        efa_kw_row.addWidget(efa_kw_lbl)
+        efa_kw_row.addWidget(self.efa_kw_edit, 1)
+        efa_lay.addLayout(efa_kw_row)
+
+        self.efa_scope_lbl = QLabel("Load wafer & select Cat/Bin or Site", efa_card)
+        self.efa_scope_lbl.setObjectName("inspectorMeta")
+        self.efa_scope_lbl.setWordWrap(True)
+        efa_lay.addWidget(self.efa_scope_lbl)
+
+        self.btn_efa_run = self._make_btn(
+            "Run EFA",
+            "search_fa",
+            efa_card,
+            self.action_efa_by_cat_site,
+            accent=True,
+            tooltip="Search 'FAIL *' and upward #### test header for selected Cat/Bin or Site",
+        )
+        self.btn_efa_run.setMinimumWidth(0)
+        self.btn_efa_run.setFixedHeight(30)
+        efa_lay.addWidget(self.btn_efa_run)
+        pv.addWidget(efa_card)
+
+        self.efa_bin_dropdown.selectionChanged.connect(
+            lambda vals: self._on_efa_dropdown_changed(self.efa_bin_edit, vals)
+        )
+        self.efa_site_dropdown.selectionChanged.connect(
+            lambda vals: self._on_efa_dropdown_changed(self.efa_site_edit, vals)
+        )
+        self.efa_bin_edit.textChanged.connect(
+            lambda _t: self._sync_efa_from_text(self.efa_bin_edit, self.efa_bin_dropdown)
+        )
+        self.efa_site_edit.textChanged.connect(
+            lambda _t: self._sync_efa_from_text(self.efa_site_edit, self.efa_site_dropdown)
+        )
+
+        # Card 3: Display Field & Colors
         disp_card, disp_lay = self._make_side_card("DISPLAY FIELD & COLORS", scroll_body)
         self.bin_combo = QComboBox(disp_card)
         for bt in BinType:
@@ -447,8 +547,6 @@ class MainWindow(QMainWindow):
         pv.addWidget(self.btn_cancel)
 
         pv.addStretch(1)
-        scroll.setWidget(scroll_body)
-        rp_outer.addWidget(scroll)
         body_row.addWidget(right_panel)
         root.addLayout(body_row, 1)
 
@@ -468,10 +566,9 @@ class MainWindow(QMainWindow):
         self._reg_action(m_func.addAction("Bin Report/&Site", self.action_bin_report_site), "bin_per_site")
         m_func.addSeparator()
         self._reg_action(m_func.addAction("&Excel .CSV", self.action_export_csv), "export_csv")
-        self._reg_action(m_func.addAction("&HTML map", self.action_export_html), "export_html")
-        self._reg_action(m_func.addAction("HTML map &w/Log", self.action_export_html_log), "export_html_log")
         m_func.addSeparator()
         self._reg_action(m_func.addAction("&Keyword in datalog", self.action_keyword_in_datalog), "keyword")
+        self._reg_action(m_func.addAction("Keyword &FA", self.action_keyword_fa), "search_fa")
 
         m_zoom = mb.addMenu("&Zoom")
         self._reg_action(m_zoom.addAction("Show &All", self.wafer_view.zoom_all), "zoom_all")
@@ -504,7 +601,6 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(build_qt_stylesheet(t))
         self.setWindowIcon(svg_qicon("wafer_brand", theme=t, size=24))
         self.brand_icon_lbl.setPixmap(svg_qpixmap("wafer_brand", theme=t, size=26))
-        self.zoom_hint_icon.setPixmap(svg_qpixmap("box_zoom", color=t.accent, theme=t, size=14))
         self.wafer_view.set_backdrop_color(t.canvas_backdrop)
 
         for target, icon_name, sz in self._themed_icons:
@@ -516,7 +612,10 @@ class MainWindow(QMainWindow):
         self.btn_theme.setIcon(svg_qicon(theme_icon, theme=t, size=16))
         self.btn_theme.setText("Light" if t.is_dark else "Dark")
         self.act_toggle_theme.setIcon(svg_qicon(theme_icon, theme=t, size=16))
+        self.efa_bin_dropdown.apply_theme(t)
+        self.efa_site_dropdown.apply_theme(t)
         self._update_kpis()
+        self._refresh_efa_scope_preview()
 
     def _update_kpis(self) -> None:
         t = self._theme
@@ -619,6 +718,7 @@ class MainWindow(QMainWindow):
         self.wafer_view.set_wafer_map(wm, keep_zoom=False)
         self.progress.setValue(100)
         self._update_kpis()
+        self._refresh_efa_card_options()
         self._update_inspector(None, None, None)
         self._update_status()
 
@@ -626,8 +726,6 @@ class MainWindow(QMainWindow):
         if mode == self._mode:
             return
         self._mode = mode
-        self.btn_mode_compat.setChecked(mode == "compat")
-        self.btn_mode_full.setChecked(mode == "full")
         self.act_mode_compat.setChecked(mode == "compat")
         self.act_mode_full.setChecked(mode == "full")
 
@@ -635,6 +733,7 @@ class MainWindow(QMainWindow):
             self._wm = self._wm.with_mode(mode)
             self.wafer_view.set_wafer_map(self._wm, keep_zoom=False)
         self._update_kpis()
+        self._refresh_efa_card_options()
         self._update_status()
 
     def _on_bin_combo_changed(self, idx: int) -> None:
@@ -688,29 +787,86 @@ class MainWindow(QMainWindow):
         self._inspected_coord = (x, y)
         self._update_inspector(x, y, die)
 
-    def _on_die_activated(self, die: Die) -> None:
+    def open_datalog_for_die(
+        self,
+        die: Die,
+        *,
+        jump_line: int | None = None,
+        match: KeywordLineMatch | None = None,
+    ) -> DatalogDialog | None:
         if self._wm is None or self._dlog_store is None:
-            return
+            return None
         if die.site <= 0:
             QMessageBox.information(self, "Datalog", "Selected die has no site/shot metadata.")
-            return
-        try:
-            res = self._dlog_store.extract_die(
-                die.site,
-                die.sysdut,
-                die.x,
-                die.y,
-                die.shot,
-                include_shot_headers=True,
-                strip_prefix=True,
-                cancel_check=self._is_cancelled,
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Datalog Error", str(exc))
-            return
+            return None
 
-        dlg = DatalogDialog(res, die, theme=self._theme, parent=self)
-        dlg.exec()
+        key = (die.x, die.y, die.site, die.shot)
+        existing = self._datalog_dialogs.get(key)
+        if existing is not None:
+            if existing.isMinimized():
+                existing.setWindowState(
+                    existing.windowState() & ~Qt.WindowState.WindowMinimized
+                )
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            target_line = jump_line
+            if target_line is None and match is not None:
+                target_line = existing.locate_match_line(
+                    match.line_text, match.occ_index, target_kind=match.kind
+                )
+            if target_line is not None:
+                existing.jump_to_line(target_line)
+            return existing
+
+        target_line = jump_line
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if match is not None:
+                res, located = self._dlog_store.extract_die_and_locate_line(
+                    die.site,
+                    die.sysdut,
+                    die.x,
+                    die.y,
+                    die.shot,
+                    target_text=match.line_text,
+                    target_kind=match.kind,
+                    occ_index=match.occ_index,
+                    cancel_check=self._is_shutting_down,
+                )
+                if target_line is None:
+                    target_line = located
+            else:
+                res = self._dlog_store.extract_die(
+                    die.site,
+                    die.sysdut,
+                    die.x,
+                    die.y,
+                    die.shot,
+                    include_shot_headers=True,
+                    strip_prefix=True,
+                    cancel_check=self._is_shutting_down,
+                )
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Datalog Error", str(exc))
+            return None
+        finally:
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+
+        dlg = DatalogDialog(res, die, theme=self._theme, parent=None)
+        dlg.closed.connect(lambda _w, k=key: self._datalog_dialogs.pop(k, None))
+        self._datalog_dialogs[key] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        if target_line is not None:
+            dlg.jump_to_line(target_line)
+        return dlg
+
+    def _on_die_activated(self, die: Die) -> None:
+        self.open_datalog_for_die(die)
 
     def action_open_selected_datalog(self) -> None:
         wm = self._require_map()
@@ -784,19 +940,32 @@ class MainWindow(QMainWindow):
         wm = self._require_map()
         if wm is None:
             return
-        text = render_bin_summary(wm, self.wafer_view.bin_type)
-        dlg = ReportDialog("Bin Summary", text, "BinSummary.TXT", theme=self._theme, parent=self)
-        dlg.exec()
+        dlg = BinHistogramDialog(
+            wm,
+            self.wafer_view.bin_type,
+            color_scheme=self.wafer_view.color_scheme,
+            theme=self._theme,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def action_bin_report_site(self) -> None:
         wm = self._require_map()
         if wm is None:
             return
-        text = render_bin_per_site(wm, self.wafer_view.bin_type)
-        dlg = ReportDialog(
-            "Bin Summary per Site", text, "BinSummaryPerSite.TXT", theme=self._theme, parent=self
+        dlg = PerSiteHeatmapDialog(
+            wm,
+            self.wafer_view.bin_type,
+            theme=self._theme,
+            parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def action_export_csv(self) -> None:
         wm = self._require_map()
@@ -813,22 +982,6 @@ class MainWindow(QMainWindow):
             return
         write_csv_map(wm, path, bin_type=bt)
         QMessageBox.information(self, "Excel .CSV", f"Saved:\n{path}")
-
-    def action_export_html(self) -> None:
-        wm = self._require_map()
-        if wm is None:
-            return
-        bt = self.wafer_view.bin_type
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save HTML map",
-            default_html_name(wm, bt, with_log=False),
-            "HTML Files (*.html *.htm);;All Files (*.*)",
-        )
-        if not path:
-            return
-        write_html_map(wm, path, bin_type=bt, colors=self.wafer_view.color_scheme)
-        QMessageBox.information(self, "HTML map", f"Saved:\n{path}")
 
     def _set_busy(self, busy: bool, status_msg: str | None = None, progress_pct: int | None = None) -> None:
         self._busy = busy
@@ -871,97 +1024,44 @@ class MainWindow(QMainWindow):
             signals.deleteLater()
             if self._closing or self._shutdown_event.is_set():
                 return
-            on_done(result)
+            try:
+                on_done(result)
+            finally:
+                if not self._is_shutting_down():
+                    self._task_cancel_event.clear()
 
         def _on_failed(err: str) -> None:
             self._active_worker = None
             signals.deleteLater()
             if self._closing or self._shutdown_event.is_set():
                 return
+            self._task_cancel_event.clear()
             self._set_busy(False, f"{progress_prefix} failed", 0)
             on_error(err)
 
-        signals.progress.connect(_on_progress)
-        signals.finished.connect(_on_finished)
-        signals.failed.connect(_on_failed)
+        signals.progress.connect(_on_progress, Qt.ConnectionType.QueuedConnection)
+        signals.finished.connect(_on_finished, Qt.ConnectionType.QueuedConnection)
+        signals.failed.connect(_on_failed, Qt.ConnectionType.QueuedConnection)
 
         def _runner() -> None:
             try:
                 res = work_fn(signals)
             except Exception as exc:
                 if not (self._closing or self._shutdown_event.is_set()):
-                    signals.failed.emit(str(exc))
+                    try:
+                        signals.failed.emit(str(exc))
+                    except RuntimeError:
+                        pass
                 return
             if not (self._closing or self._shutdown_event.is_set()):
-                signals.finished.emit(res)
+                try:
+                    signals.finished.emit(res)
+                except RuntimeError:
+                    pass
 
         worker = threading.Thread(target=_runner, daemon=True, name=name)
         self._active_worker = worker
         worker.start()
-
-    def action_export_html_log(self) -> None:
-        wm = self._require_map()
-        if wm is None or self._dlog_store is None:
-            return
-        if self._busy:
-            QMessageBox.information(self, "HTML map w/Log", "Another background task is already running.")
-            return
-        bt = self.wafer_view.bin_type
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save HTML map w/Log",
-            default_html_name(wm, bt, with_log=True),
-            "HTML Files (*.html *.htm);;All Files (*.*)",
-        )
-        if not path:
-            return
-
-        store = self._dlog_store
-        colors = self.wafer_view.color_scheme
-
-        def _work(sig: _TaskSignals) -> Path | None:
-            def extract_one(d: Die) -> str:
-                if self._is_cancelled():
-                    return ""
-                try:
-                    return store.extract_die(
-                        d.site,
-                        d.sysdut,
-                        d.x,
-                        d.y,
-                        d.shot,
-                        include_shot_headers=True,
-                        strip_prefix=True,
-                        cancel_check=self._is_cancelled,
-                    ).text
-                except Exception as exc:
-                    return f"[Error extracting datalog: {exc}]"
-
-            return write_html_map_with_log(
-                wm,
-                path,
-                extract_fn=extract_one,
-                bin_type=bt,
-                colors=colors,
-                progress_cb=lambda i, tot: sig.progress.emit(i, tot),
-                cancel_check=self._is_cancelled,
-            )
-
-        def _done(out_path: object) -> None:
-            if out_path is None or self._task_cancel_event.is_set():
-                self._set_busy(False, "HTML export cancelled.", 0)
-                return
-            self._set_busy(False, f"Saved {Path(str(out_path)).name}", 100)
-            QMessageBox.information(self, "HTML map w/Log", f"Saved:\n{out_path}")
-
-        self._start_background_task(
-            name="vkwmap-html-log",
-            initial_status="Exporting HTML map w/Log...",
-            work_fn=_work,
-            on_done=_done,
-            on_error=lambda err: QMessageBox.warning(self, "HTML Export Error", err),
-            progress_prefix="Exporting HTML map w/Log",
-        )
 
     def action_keyword_in_datalog(self) -> None:
         wm = self._require_map()
@@ -1016,6 +1116,390 @@ class MainWindow(QMainWindow):
             progress_prefix=f"Scanning '{query.keyword}'",
         )
 
+    def _refresh_efa_card_options(self) -> None:
+        if self._wm is None:
+            self._efa_visible_dies = []
+            self._efa_pair_counts = Counter()
+            self.efa_bin_dropdown.set_items([], preserve_checked=False)
+            self.efa_site_dropdown.set_items([], preserve_checked=False)
+            self._refresh_efa_scope_preview()
+            return
+        vis = self._wm.visible_dies(require_bin=True)
+        self._efa_visible_dies = vis
+        self._efa_pair_counts = Counter((d.site, d.bin) for d in vis)
+        bin_counts = Counter(d.bin for d in vis if d.bin is not None)
+        site_counts = Counter(d.site for d in vis if d.site > 0)
+        bin_items = [(b, f"Bin {b} ({bin_counts[b]:,} dies)") for b in sorted(bin_counts)]
+        site_items = [(s, f"Site {s} ({site_counts[s]:,} dies)") for s in sorted(site_counts)]
+        self.efa_bin_dropdown.set_items(bin_items, preserve_checked=True)
+        self.efa_site_dropdown.set_items(site_items, preserve_checked=True)
+        self._sync_efa_from_text(self.efa_bin_edit, self.efa_bin_dropdown)
+        self._sync_efa_from_text(self.efa_site_edit, self.efa_site_dropdown)
+        self._refresh_efa_scope_preview()
+
+    def _on_efa_dropdown_changed(self, edit: QLineEdit, values: list[int]) -> None:
+        if self._efa_syncing:
+            return
+        self._efa_syncing = True
+        try:
+            edit.setText(",".join(str(v) for v in values))
+        finally:
+            self._efa_syncing = False
+        self._refresh_efa_scope_preview()
+
+    def _sync_efa_from_text(
+        self, edit: QLineEdit, dropdown: _MultiSelectDropdown
+    ) -> None:
+        if not self._efa_syncing:
+            raw = edit.text().strip()
+            self._efa_syncing = True
+            try:
+                if not raw:
+                    dropdown.set_checked_values(())
+                else:
+                    try:
+                        dropdown.set_checked_values(parse_bin_spec(raw))
+                    except ValueError:
+                        pass
+            finally:
+                self._efa_syncing = False
+        self._refresh_efa_scope_preview()
+
+    def _refresh_efa_scope_preview(self) -> None:
+        t = self._theme
+        if self._wm is None:
+            self.efa_scope_lbl.setText("Load wafer & select Cat/Bin or Site")
+            self.efa_scope_lbl.setStyleSheet(f"color: {t.text_muted};")
+            return
+        b_raw = self.efa_bin_edit.text().strip()
+        s_raw = self.efa_site_edit.text().strip()
+        try:
+            b_set = parse_bin_spec(b_raw) if b_raw else None
+            s_set = parse_bin_spec(s_raw) if s_raw else None
+        except ValueError as exc:
+            self.efa_scope_lbl.setText(f"Invalid spec: {exc}")
+            self.efa_scope_lbl.setStyleSheet(f"color: {t.fail_color};")
+            return
+        if b_set is None and s_set is None:
+            self.efa_scope_lbl.setText("Select Cat/Bin or Site to enable EFA")
+            self.efa_scope_lbl.setStyleSheet(f"color: {t.text_secondary};")
+            return
+        total_matched = 0
+        matched_sites: set[int] = set()
+        for (d_site, d_bin), cnt in self._efa_pair_counts.items():
+            if s_set is not None and d_site not in s_set:
+                continue
+            if b_set is not None and (d_bin is None or d_bin not in b_set):
+                continue
+            total_matched += cnt
+            if d_site > 0:
+                matched_sites.add(d_site)
+        if total_matched == 0:
+            self.efa_scope_lbl.setText("Target: 0 dies match Cat/Bin / Site")
+            self.efa_scope_lbl.setStyleSheet(f"color: {t.warn_color};")
+        else:
+            self.efa_scope_lbl.setText(
+                f"Target: {total_matched:,} dies across {len(matched_sites):,} site(s)"
+            )
+            self.efa_scope_lbl.setStyleSheet(f"color: {t.accent};")
+
+    def _run_site_progress_task(
+        self,
+        *,
+        name: str,
+        prog_title: str,
+        keyword: str,
+        scope_label: str,
+        status_prefix: str,
+        scan_fn: Callable[[Callable[[int, int, int], None]], object],
+        on_done: Callable[[object, bool], None],
+        error_title: str,
+    ) -> None:
+        self._task_cancel_event.clear()
+        self._set_busy(True, f"{status_prefix} scanning '{keyword}'...", 0)
+
+        prog_dlg = CenteredProgressDialog(
+            title=prog_title,
+            keyword=keyword,
+            scope_label=scope_label,
+            theme=self._theme,
+            parent=self,
+        )
+        prog_dlg.cancelRequested.connect(self.action_cancel_task)
+        self._progress_dlg = prog_dlg
+        prog_dlg.show()
+
+        signals = _FATaskSignals(self)
+
+        def _on_progress(sites_done: int, total_sites: int, matches_found: int) -> None:
+            if self._closing or self._shutdown_event.is_set():
+                return
+            pct = int(sites_done * 100 / max(1, total_sites))
+            self.progress.setValue(max(0, min(100, pct)))
+            self.statusBar().showMessage(
+                f"{status_prefix} '{keyword}': site {sites_done:,}/{total_sites:,} ({matches_found:,} matches)"
+            )
+            if self._progress_dlg is prog_dlg:
+                prog_dlg.update_progress(sites_done, total_sites, matches_found)
+
+        def _close_prog() -> None:
+            if self._progress_dlg is prog_dlg:
+                self._progress_dlg = None
+                prog_dlg.mark_finished()
+                prog_dlg.close()
+                prog_dlg.deleteLater()
+
+        def _on_finished(result_obj: object) -> None:
+            self._active_worker = None
+            signals.deleteLater()
+            _close_prog()
+            was_cancelled = self._task_cancel_event.is_set()
+            if not self._is_shutting_down():
+                self._task_cancel_event.clear()
+            if self._closing or self._shutdown_event.is_set():
+                return
+            on_done(result_obj, was_cancelled)
+
+        def _on_failed(err: str) -> None:
+            self._active_worker = None
+            signals.deleteLater()
+            _close_prog()
+            if not self._is_shutting_down():
+                self._task_cancel_event.clear()
+            if self._closing or self._shutdown_event.is_set():
+                return
+            self._set_busy(False, f"{status_prefix} failed.", 0)
+            QMessageBox.warning(self, error_title, err)
+
+        signals.progress.connect(_on_progress, Qt.ConnectionType.QueuedConnection)
+        signals.finished.connect(_on_finished, Qt.ConnectionType.QueuedConnection)
+        signals.failed.connect(_on_failed, Qt.ConnectionType.QueuedConnection)
+
+        def _emit_prog(s_done: int, s_tot: int, found: int) -> None:
+            try:
+                signals.progress.emit(s_done, s_tot, found)
+            except RuntimeError:
+                pass
+
+        def _runner() -> None:
+            try:
+                res = scan_fn(_emit_prog)
+            except Exception as exc:
+                if not (self._closing or self._shutdown_event.is_set()):
+                    try:
+                        signals.failed.emit(str(exc))
+                    except RuntimeError:
+                        pass
+                return
+            if not (self._closing or self._shutdown_event.is_set()):
+                try:
+                    signals.finished.emit(res)
+                except RuntimeError:
+                    pass
+
+        worker = threading.Thread(target=_runner, daemon=True, name=name)
+        self._active_worker = worker
+        worker.start()
+
+    def action_keyword_fa(self) -> None:
+        wm = self._require_map()
+        if wm is None or self._dlog_store is None:
+            return
+        if self._busy:
+            QMessageBox.information(self, "Keyword FA", "Another background task is already running.")
+            return
+
+        all_dies = wm.visible_dies(require_bin=True)
+        prompt = KeywordFAPromptDialog(
+            title="Keyword FA — Search Wafer",
+            initial_keyword=self._last_fa_keyword or self._settings.keyword,
+            show_scope_filters=True,
+            available_dies=all_dies,
+            initial_site_spec=self._last_fa_site_spec,
+            initial_bin_spec=self._last_fa_bin_spec,
+            theme=self._theme,
+            parent=self,
+        )
+        try:
+            if not prompt.exec() or not prompt.keyword:
+                return
+
+            keyword = prompt.keyword
+            self._last_fa_keyword = keyword
+            self._last_fa_site_spec = prompt.site_spec
+            self._last_fa_bin_spec = prompt.bin_spec
+            scope_label = prompt.scope_label
+            store = self._dlog_store
+            dies = filter_dies_by_site_and_bin(
+                all_dies,
+                sites=prompt.selected_sites,
+                bins=prompt.selected_bins,
+            )
+        finally:
+            prompt.deleteLater()
+
+        def _done(result_obj: object, was_cancelled: bool) -> None:
+            if not isinstance(result_obj, WaferKeywordScanResult):
+                self._set_busy(False, "Keyword FA failed.", 0)
+                return
+            if result_obj.cancelled or was_cancelled:
+                self._set_busy(False, "Keyword FA cancelled.", 0)
+                return
+            self._set_busy(
+                False,
+                f"Keyword FA '{keyword}': {len(result_obj.matches):,} matches across {result_obj.matched_die_count:,} dies ({result_obj.elapsed_sec:.2f}s)",
+                100,
+            )
+            if not result_obj.matches:
+                QMessageBox.information(
+                    self,
+                    "Keyword FA",
+                    f"No matching lines found for '{keyword}' across {result_obj.total_dies:,} dies.",
+                )
+                return
+            res_dlg = WaferKeywordFAResultsDialog(
+                result_obj, scope_label=scope_label, theme=self._theme, parent=None
+            )
+            res_dlg.matchActivated.connect(self._on_fa_match_clicked)
+            res_dlg.finished.connect(
+                lambda _r, ref=res_dlg: self._fa_dialogs.remove(ref)
+                if ref in self._fa_dialogs
+                else None
+            )
+            self._fa_dialogs.append(res_dlg)
+            res_dlg.show()
+            res_dlg.raise_()
+
+        self._run_site_progress_task(
+            name="vkwmap-keyword-fa",
+            prog_title="Keyword FA — Scanning Wafer",
+            keyword=keyword,
+            scope_label=scope_label,
+            status_prefix="Keyword FA",
+            scan_fn=lambda emit_cb: store.scan_keyword_lines_wafer(
+                dies,
+                keyword,
+                case_sensitive=False,
+                include_shot_headers=False,
+                cancel_check=self._is_cancelled,
+                progress_cb=emit_cb,
+            ),
+            on_done=_done,
+            error_title="Keyword FA Error",
+        )
+
+    def action_efa_by_cat_site(self) -> None:
+        wm = self._require_map()
+        if wm is None or self._dlog_store is None:
+            return
+        if self._busy:
+            QMessageBox.information(self, "EFA by Cat/Site", "Another background task is already running.")
+            return
+
+        keyword = self.efa_kw_edit.text().strip() or "FAIL *"
+        try:
+            compile_wildcard_bytes(keyword, case_sensitive=False)
+        except (UnicodeEncodeError, ValueError) as exc:
+            QMessageBox.warning(self, "EFA by Cat/Site", f"Invalid keyword '{keyword}':\n{exc}")
+            return
+
+        b_raw = self.efa_bin_edit.text().strip()
+        s_raw = self.efa_site_edit.text().strip()
+        if not b_raw and not s_raw:
+            QMessageBox.information(
+                self,
+                "EFA by Cat/Site",
+                "Please select or enter at least one Cat/Bin or Site.",
+            )
+            return
+        try:
+            b_set = parse_bin_spec(b_raw) if b_raw else None
+            s_set = parse_bin_spec(s_raw) if s_raw else None
+        except ValueError as exc:
+            QMessageBox.warning(self, "EFA by Cat/Site", f"Invalid Cat/Bin or Site filter:\n{exc}")
+            return
+
+        all_dies = wm.visible_dies(require_bin=True)
+        dies = filter_dies_by_site_and_bin(all_dies, sites=s_set, bins=b_set)
+        if not dies:
+            QMessageBox.warning(
+                self, "EFA by Cat/Site", "No dies match the selected Cat/Bin or Site."
+            )
+            return
+
+        parts: list[str] = []
+        if b_raw:
+            parts.append(f"Cat/Bin: {b_raw}")
+        if s_raw:
+            parts.append(f"Site: {s_raw}")
+        scope_label = " | ".join(parts)
+        store = self._dlog_store
+
+        def _done(result_obj: object, was_cancelled: bool) -> None:
+            if not isinstance(result_obj, WaferEfaScanResult):
+                self._set_busy(False, "EFA scan failed.", 0)
+                return
+            if result_obj.cancelled or was_cancelled:
+                self._set_busy(False, "EFA scan cancelled.", 0)
+                return
+            self._set_busy(
+                False,
+                f"EFA '{keyword}': {len(result_obj.matches):,} hits across {result_obj.matched_die_count:,} dies ({result_obj.elapsed_sec:.2f}s)",
+                100,
+            )
+            if not result_obj.matches:
+                QMessageBox.information(
+                    self,
+                    "EFA by Cat/Site",
+                    f"No lines matched '{keyword}' across {result_obj.total_dies:,} dies ({scope_label}).",
+                )
+                return
+            res_dlg = EfaResultsDialog(
+                result_obj, scope_label=scope_label, theme=self._theme, parent=None
+            )
+            res_dlg.matchActivated.connect(self._on_fa_match_clicked)
+            res_dlg.finished.connect(
+                lambda _r, ref=res_dlg: self._fa_dialogs.remove(ref)
+                if ref in self._fa_dialogs
+                else None
+            )
+            self._fa_dialogs.append(res_dlg)
+            res_dlg.show()
+            res_dlg.raise_()
+
+        self._run_site_progress_task(
+            name="vkwmap-efa-scan",
+            prog_title="EFA by Cat/Site — Scanning Wafer",
+            keyword=keyword,
+            scope_label=scope_label,
+            status_prefix="EFA",
+            scan_fn=lambda emit_cb: store.scan_efa_wafer(
+                dies,
+                keyword,
+                case_sensitive=False,
+                cancel_check=self._is_cancelled,
+                progress_cb=emit_cb,
+            ),
+            on_done=_done,
+            error_title="EFA Error",
+        )
+
+    def _on_fa_match_clicked(self, match_obj: object) -> None:
+        if isinstance(match_obj, EfaLineMatch):
+            match_obj = KeywordLineMatch(
+                die=match_obj.die,
+                kind=match_obj.kind,
+                line_text=match_obj.line_text,
+                occ_index=match_obj.occ_index,
+                file_offset=match_obj.file_offset,
+            )
+        elif not isinstance(match_obj, KeywordLineMatch):
+            return
+        d = match_obj.die
+        self._inspected_coord = (d.x, d.y)
+        self._update_inspector(d.x, d.y, d)
+        self.open_datalog_for_die(d, match=match_obj)
+
     def action_color_repaint(self) -> None:
         default_bin: int | None = None
         if self._wm is not None:
@@ -1039,6 +1523,20 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._shutdown_event.set()
         self._task_cancel_event.set()
+        if self._progress_dlg is not None:
+            pd = self._progress_dlg
+            self._progress_dlg = None
+            pd.mark_finished()
+            pd.close()
+            pd.deleteLater()
+        for dlg in list(self._datalog_dialogs.values()):
+            dlg.close()
+            dlg.deleteLater()
+        self._datalog_dialogs.clear()
+        for fa_dlg in list(self._fa_dialogs):
+            fa_dlg.close()
+            fa_dlg.deleteLater()
+        self._fa_dialogs.clear()
         worker = self._active_worker
         if worker is not None and worker.is_alive():
             worker.join(timeout=0.5)

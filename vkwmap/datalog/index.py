@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import mmap
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from .keyword import KeywordQuery, extract_keyword_value
 from .locate import discover_all_site_datalogs, locate_site_datalog
@@ -129,6 +131,7 @@ class DatalogExtractResult:
     lines: list[str]
     elapsed_sec: float
     byte_count: int
+    line_kinds: list[str] | None = None
 
     @property
     def text(self) -> str:
@@ -144,6 +147,137 @@ class DatalogExtractResult:
     def default_save_name(self, dbin: int) -> str:
         """Default save name matching `DATALOG_X%dY%d_DBIN%d.TXT`."""
         return f"DATALOG_X{self.x}Y{self.y}_DBIN{dbin}.TXT"
+
+
+def locate_matching_line(
+    lines: Sequence[str],
+    line_kinds: Sequence[str] | None,
+    target_text: str,
+    *,
+    target_kind: str | None = None,
+    occ_index: int = 0,
+) -> int | None:
+    """Find 1-based line number matching `(target_kind, target_text)` at `occ_index`."""
+    seen = 0
+    fallback: int | None = None
+    use_kind = target_kind is not None and line_kinds is not None
+    for idx, body in enumerate(lines, 1):
+        if body != target_text:
+            continue
+        if fallback is None:
+            fallback = idx
+        if not use_kind or (idx - 1 < len(line_kinds) and line_kinds[idx - 1] == target_kind):
+            if seen == occ_index:
+                return idx
+            seen += 1
+    return fallback
+
+
+def _parse_datalog_line_header(raw: bytes) -> tuple[int, int] | None:
+    """Validate VK datalog prefix `K:SSSS:XXXX,YYYY:TTT:` and return `(kind_byte, td)`."""
+    if len(raw) < 21:
+        return None
+    kind = raw[0]
+    if kind not in (84, 69, 71, 66, 70):  # T, E, G, B, F
+        return None
+    if (
+        raw[1] != 58
+        or raw[6] != 58
+        or raw[11] != 44
+        or raw[16] != 58
+        or raw[20] != 58
+    ):
+        return None
+    try:
+        td = int(raw[17:20])
+    except ValueError:
+        return None
+    return kind, td
+
+
+_EFA_HEADER_RE = re.compile(rb"#{4,}\s*[^#\r\n]*\.[^#\r\n]*#{4,}")
+
+
+def compile_wildcard_bytes(
+    pattern: str,
+    *,
+    case_sensitive: bool = False,
+) -> tuple[bytes, re.Pattern[bytes]]:
+    """Compile a Latin-1 `*`/`?` wildcard keyword into an unanchored bytes regex."""
+    stripped = pattern.strip()
+    core = stripped.strip("*")
+    if not core or not any(ch not in ("*", "?") for ch in core):
+        raise ValueError("Keyword must contain at least one non-wildcard character.")
+    core_bytes = core.encode("latin-1")
+    parts: list[bytes] = []
+    for byte in core_bytes:
+        if byte == 42:  # '*'
+            parts.append(b"[^\r\n]*")
+        elif byte == 63:  # '?'
+            parts.append(b"[^\r\n]")
+        else:
+            parts.append(re.escape(bytes((byte,))))
+    core_pat = b"".join(parts)
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return core_pat, re.compile(core_pat, flags)
+
+
+def _extract_wildcard_anchor(pattern: str) -> bytes:
+    """Return longest contiguous literal segment from a `*`/`?` wildcard pattern."""
+    segments = [seg for seg in re.split(r"[*?]+", pattern.strip()) if seg]
+    if not segments:
+        raise ValueError("Keyword must contain at least one non-wildcard character.")
+    longest = max(segments, key=len)
+    return longest.encode("latin-1")
+
+
+@dataclass(slots=True, frozen=True)
+class KeywordLineMatch:
+    """Single keyword-matching datalog line bound to a die."""
+
+    die: Die
+    kind: str
+    line_text: str
+    occ_index: int = 0
+    file_offset: int = 0
+
+
+@dataclass(slots=True)
+class WaferKeywordScanResult:
+    """Wafer-wide keyword scan result listing all matching lines per die."""
+
+    keyword: str
+    matches: list[KeywordLineMatch]
+    total_dies: int
+    matched_die_count: int
+    elapsed_sec: float
+    truncated: bool = False
+    cancelled: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class EfaLineMatch:
+    """Single EFA keyword match bound to a die plus its nearest upward #### test header."""
+
+    die: Die
+    kind: str
+    test_header: str
+    line_text: str
+    occ_index: int = 0
+    file_offset: int = 0
+
+
+@dataclass(slots=True)
+class WaferEfaScanResult:
+    """EFA scan result for selected Cat/Site dies."""
+
+    keyword: str
+    matches: list[EfaLineMatch]
+    total_dies: int
+    matched_die_count: int
+    elapsed_sec: float
+    truncated: bool = False
+    cancelled: bool = False
 
 
 def direct_scan_die(
@@ -168,6 +302,162 @@ def direct_scan_die(
     return out
 
 
+def _iter_file_line_buffers(
+    path: Path,
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    chunk_size: int = 262_144,
+    spans: Sequence[tuple[int, int]] | None = None,
+) -> Iterable[tuple[int, bytes, bool]]:
+    """Yield `(buf_offset, buf, is_eof_tail)` line-aligned blocks across `spans`."""
+    file_size = path.stat().st_size
+    if file_size == 0:
+        return
+    if spans is None:
+        ranges: list[tuple[int, int]] = [(0, file_size)]
+    else:
+        ranges = []
+        for st, en in sorted(spans):
+            s = max(0, st)
+            e = min(file_size, en)
+            if e <= s:
+                continue
+            if ranges and s <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], e))
+            else:
+                ranges.append((s, e))
+    if not ranges:
+        return
+
+    with path.open("rb") as fh:
+        for span_start, span_end in ranges:
+            if cancel_check is not None and cancel_check():
+                return
+            if span_start > 0:
+                fh.seek(span_start)
+            pos_in_file = span_start
+            carry = b""
+            carry_offset = span_start
+            while pos_in_file < span_end:
+                if cancel_check is not None and cancel_check():
+                    return
+                to_read = min(chunk_size, span_end - pos_in_file)
+                chunk = fh.read(to_read)
+                if not chunk:
+                    break
+                pos_in_file += len(chunk)
+                data = carry + chunk if carry else chunk
+                last_nl = data.rfind(b"\n")
+                if last_nl == -1:
+                    carry = data
+                    continue
+                buf = data[: last_nl + 1]
+                next_carry = data[last_nl + 1 :]
+                buf_offset = carry_offset
+                carry = next_carry
+                carry_offset += len(buf)
+                yield buf_offset, buf, False
+
+            if carry and (cancel_check is None or not cancel_check()):
+                yield carry_offset, carry, True
+
+
+def _iter_chunked_matching_lines(
+    path: Path,
+    kw_bytes: bytes,
+    kw_re: re.Pattern[bytes] | None,
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    chunk_size: int = 262_144,
+    spans: Sequence[tuple[int, int]] | None = None,
+) -> Iterable[tuple[int, bytes]]:
+    """Stream complete lines matching `kw_bytes` / `kw_re` in 256 KB chunks."""
+    if not kw_bytes and kw_re is None:
+        return
+    for buf_offset, buf, is_tail in _iter_file_line_buffers(
+        path, cancel_check, chunk_size=chunk_size, spans=spans
+    ):
+        if is_tail:
+            matched = (
+                (buf.find(kw_bytes) != -1)
+                if kw_re is None
+                else (kw_re.search(buf) is not None)
+            )
+            if matched:
+                raw_end = len(buf)
+                if raw_end > 0 and buf[raw_end - 1] == 13:
+                    raw_end -= 1
+                yield buf_offset, buf[:raw_end]
+            continue
+
+        pos = 0
+        buf_len = len(buf)
+        while pos < buf_len:
+            if kw_re is None:
+                hit = buf.find(kw_bytes, pos)
+            else:
+                m = kw_re.search(buf, pos)
+                hit = -1 if m is None else m.start()
+            if hit == -1:
+                break
+            nl_prev = buf.rfind(b"\n", 0, hit)
+            line_start = 0 if nl_prev == -1 else nl_prev + 1
+            nl_next = buf.find(b"\n", hit)
+            raw_end = buf_len if nl_next == -1 else nl_next
+            pos = buf_len if nl_next == -1 else nl_next + 1
+            if raw_end > line_start and buf[raw_end - 1] == 13:
+                raw_end -= 1
+            yield (buf_offset + line_start), buf[line_start:raw_end]
+
+
+def _iter_chunked_dual_find_lines(
+    path: Path,
+    needle_a: bytes,
+    needle_b: bytes,
+    *,
+    case_sensitive_b: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    chunk_size: int = 262_144,
+    spans: Sequence[tuple[int, int]] | None = None,
+) -> Iterable[tuple[int, bytes]]:
+    """Stream lines matching either `needle_a` (exact) or `needle_b` via C `bytes.find`."""
+    if not needle_a or not needle_b:
+        return
+    nb = needle_b if case_sensitive_b else needle_b.lower()
+    for buf_offset, buf, is_tail in _iter_file_line_buffers(
+        path, cancel_check, chunk_size=chunk_size, spans=spans
+    ):
+        buf_b = buf if case_sensitive_b else buf.lower()
+        if is_tail:
+            if buf.find(needle_a) != -1 or buf_b.find(nb) != -1:
+                raw_end = len(buf)
+                if raw_end > 0 and buf[raw_end - 1] == 13:
+                    raw_end -= 1
+                yield buf_offset, buf[:raw_end]
+            continue
+
+        buf_len = len(buf)
+        na_pos = buf.find(needle_a, 0)
+        nb_pos = buf_b.find(nb, 0)
+        while na_pos != -1 or nb_pos != -1:
+            if na_pos != -1 and (nb_pos == -1 or na_pos <= nb_pos):
+                hit = na_pos
+            else:
+                hit = nb_pos
+            nl_prev = buf.rfind(b"\n", 0, hit)
+            line_start = 0 if nl_prev == -1 else nl_prev + 1
+            nl_next = buf.find(b"\n", hit)
+            raw_end = buf_len if nl_next == -1 else nl_next
+            pos = buf_len if nl_next == -1 else nl_next + 1
+            if raw_end > line_start and buf[raw_end - 1] == 13:
+                raw_end -= 1
+            yield (buf_offset + line_start), buf[line_start:raw_end]
+            if na_pos != -1 and na_pos < pos:
+                na_pos = buf.find(needle_a, pos)
+            if nb_pos != -1 and nb_pos < pos:
+                nb_pos = buf_b.find(nb, pos)
+
+
 @dataclass
 class DatalogStore:
     """Lazy-cached shot-boundary index store across all site datalog files."""
@@ -175,14 +465,17 @@ class DatalogStore:
     search_dir: Path
     lot: str
     _indices: dict[int, SiteDatalogIndex] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def index_site(self, site: int, *, exact: bool = False) -> SiteDatalogIndex:
-        existing = self._indices.get(site)
-        if existing is not None and (not exact or existing.exact):
-            return existing
+        with self._lock:
+            existing = self._indices.get(site)
+            if existing is not None and (not exact or existing.exact):
+                return existing
         path = locate_site_datalog(self.search_dir, self.lot, site)
         idx = SiteDatalogIndex.build(path, exact=exact)
-        self._indices[site] = idx
+        with self._lock:
+            self._indices[site] = idx
         return idx
 
     def index_all_sites(
@@ -203,14 +496,18 @@ class DatalogStore:
         total = len(target_sites)
         for i, site in enumerate(target_sites, 1):
             if site in site_files:
-                existing = self._indices.get(site)
+                with self._lock:
+                    existing = self._indices.get(site)
                 if existing is None or (exact and not existing.exact):
-                    self._indices[site] = SiteDatalogIndex.build(site_files[site], exact=exact)
+                    built = SiteDatalogIndex.build(site_files[site], exact=exact)
+                    with self._lock:
+                        self._indices[site] = built
             else:
                 self.index_site(site, exact=exact)
             if progress_cb is not None:
                 progress_cb(i, total, site)
-        return dict(self._indices)
+        with self._lock:
+            return dict(self._indices)
 
     def extract_die(
         self,
@@ -234,6 +531,7 @@ class DatalogStore:
             spans = idx.td_spans.get(td)
 
         lines: list[str] = []
+        line_kinds: list[str] = []
         byte_count = 0
         if spans and idx.file_size > 0 and not (cancel_check is not None and cancel_check()):
             if include_shot_headers:
@@ -276,6 +574,7 @@ class DatalogStore:
                             raw = m.group(0)
                             byte_count += len(raw)
                             text = raw.decode("latin-1")
+                            line_kinds.append(chr(raw[0]) if raw else "")
                             lines.append(text[21:] if strip_prefix else text)
                 finally:
                     mm.close()
@@ -290,6 +589,7 @@ class DatalogStore:
             lines=lines,
             elapsed_sec=elapsed,
             byte_count=byte_count,
+            line_kinds=line_kinds,
         )
 
     def scan_keyword_wafer(
@@ -302,10 +602,13 @@ class DatalogStore:
         cancel_check: Callable[[], bool] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> dict[tuple[int, int], str]:
-        """Scan site datalog files once per site via ``mmap.find`` for keyword values."""
+        """Scan site datalog files once per site in 256 KB chunks for keyword values."""
         if not query.keyword:
             return {}
-        kw_bytes = query.keyword.encode("latin-1", errors="ignore")
+        try:
+            kw_bytes = query.keyword.encode("latin-1")
+        except UnicodeEncodeError:
+            return {}
         if not kw_bytes:
             return {}
 
@@ -345,68 +648,461 @@ class DatalogStore:
             remaining = len(die_map)
             size = site_path.stat().st_size
             if size > 0 and remaining > 0:
-                with site_path.open("rb") as fh:
-                    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-                    try:
-                        pos = 0
-                        hits = 0
-                        while pos < size and remaining > 0:
-                            if cancel_check is not None and (hits & 1023) == 0 and cancel_check():
-                                break
-                            hit = mm.find(kw_bytes, pos)
-                            if hit == -1:
-                                break
-                            hits += 1
-                            nl_prev = mm.rfind(b"\n", 0, hit)
-                            line_start = 0 if nl_prev == -1 else nl_prev + 1
-                            nl_next = mm.find(b"\n", hit)
-                            raw_end = size if nl_next == -1 else nl_next
-                            pos = size if nl_next == -1 else nl_next + 1
-                            if raw_end > line_start and mm[raw_end - 1] == 13:
-                                raw_end -= 1
-                            if raw_end - line_start < 21:
-                                continue
-                            raw = mm[line_start:raw_end]
-                            kind = raw[0]
-                            if kind not in (84, 69, 71, 66, 70):  # T, E, G, B, F
-                                continue
-                            if raw[1] != 58 or raw[6] != 58 or raw[11] != 44 or raw[16] != 58 or raw[20] != 58:
-                                continue
-                            try:
-                                td = int(raw[17:20])
-                            except ValueError:
-                                continue
-                            pending = td_pending.get(td)
-                            if not pending:
-                                continue
-                            if kind in (84, 69):
-                                try:
-                                    key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
-                                except ValueError:
-                                    continue
-                                if key not in pending:
-                                    continue
-                                text = raw.decode("latin-1")
-                                val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
-                                if val is not None:
-                                    d = die_map[key]
-                                    results[(d.x, d.y)] = val
-                                    pending.remove(key)
-                                    remaining -= 1
-                            elif include_shot_headers and raw[2:16] == b"----:----,----":
-                                text = raw.decode("latin-1")
-                                val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
-                                if val is not None:
-                                    for key in list(pending):
-                                        d = die_map[key]
-                                        results[(d.x, d.y)] = val
-                                    remaining -= len(pending)
-                                    pending.clear()
-                    finally:
-                        mm.close()
+                for _offset, raw in _iter_chunked_matching_lines(
+                    site_path, kw_bytes, None, cancel_check
+                ):
+                    if remaining <= 0 or (cancel_check is not None and cancel_check()):
+                        break
+                    hdr = _parse_datalog_line_header(raw)
+                    if hdr is None:
+                        continue
+                    kind, td = hdr
+                    pending = td_pending.get(td)
+                    if not pending:
+                        continue
+                    if kind in (84, 69):
+                        try:
+                            key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                        except ValueError:
+                            continue
+                        if key not in pending:
+                            continue
+                        text = raw.decode("latin-1")
+                        val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
+                        if val is not None:
+                            d = die_map[key]
+                            results[(d.x, d.y)] = val
+                            pending.remove(key)
+                            remaining -= 1
+                    elif include_shot_headers and raw[2:16] == b"----:----,----":
+                        text = raw.decode("latin-1")
+                        val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
+                        if val is not None:
+                            for key in list(pending):
+                                d = die_map[key]
+                                results[(d.x, d.y)] = val
+                            remaining -= len(pending)
+                            pending.clear()
 
             processed += len(site_dies)
             if progress_cb is not None:
                 progress_cb(processed, total)
 
         return results
+
+    def scan_keyword_lines_wafer(
+        self,
+        dies: Iterable[Die],
+        keyword: str,
+        *,
+        case_sensitive: bool = False,
+        include_shot_headers: bool = False,
+        max_matches: int = 200_000,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int, int], None] | None = None,
+    ) -> WaferKeywordScanResult:
+        """Scan all site datalog files in parallel and return every matching line per die."""
+        t0 = time.perf_counter()
+        kw = keyword.strip()
+        target_dies = [d for d in dies if d.site > 0]
+        total_dies = len(target_dies)
+        if not kw or total_dies == 0:
+            return WaferKeywordScanResult(
+                keyword=kw,
+                matches=[],
+                total_dies=total_dies,
+                matched_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+
+        try:
+            kw_bytes = kw.encode("latin-1")
+        except UnicodeEncodeError:
+            return WaferKeywordScanResult(
+                keyword=kw,
+                matches=[],
+                total_dies=total_dies,
+                matched_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+        if not kw_bytes:
+            return WaferKeywordScanResult(
+                keyword=kw,
+                matches=[],
+                total_dies=total_dies,
+                matched_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+        kw_re = None if case_sensitive else re.compile(re.escape(kw_bytes), re.IGNORECASE)
+
+        by_site: dict[int, list[Die]] = {}
+        for d in target_dies:
+            by_site.setdefault(d.site, []).append(d)
+
+        total_sites = len(by_site)
+        lock = threading.Lock()
+        sites_done = 0
+        total_found = 0
+        truncated = False
+        cancelled = False
+
+        if progress_cb is not None:
+            progress_cb(0, total_sites, 0)
+
+        def _scan_site(site: int, site_dies: list[Die]) -> tuple[int, list[KeywordLineMatch]]:
+            nonlocal sites_done, total_found, truncated, cancelled
+            site_matches: list[KeywordLineMatch] = []
+            if (cancel_check is not None and cancel_check()) or truncated:
+                with lock:
+                    sites_done += 1
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, min(total_found, max_matches))
+                return site, site_matches
+
+            try:
+                site_path = locate_site_datalog(self.search_dir, self.lot, site)
+            except FileNotFoundError:
+                with lock:
+                    sites_done += 1
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, min(total_found, max_matches))
+                return site, site_matches
+
+            die_map: dict[tuple[int, int, int, int], Die] = {}
+            td_dies: dict[int, list[Die]] = {}
+            for d in site_dies:
+                td = d.shot + 1
+                die_map[(d.sysdut, d.x, d.y, td)] = d
+                td_dies.setdefault(td, []).append(d)
+            for td_list in td_dies.values():
+                td_list.sort(key=lambda item: (item.y, item.x))
+
+            occ_counts: dict[tuple[int, int, str, str], int] = {}
+            size = site_path.stat().st_size
+            if size > 0:
+                for line_start, raw in _iter_chunked_matching_lines(
+                    site_path,
+                    kw_bytes,
+                    kw_re,
+                    cancel_check=lambda: (
+                        truncated or (cancel_check is not None and cancel_check())
+                    ),
+                ):
+                    hdr = _parse_datalog_line_header(raw)
+                    if hdr is None:
+                        continue
+                    kind_b, td = hdr
+                    body_bytes = raw[21:]
+                    if kw_re is None:
+                        if kw_bytes not in body_bytes:
+                            continue
+                    elif kw_re.search(body_bytes) is None:
+                        continue
+                    if td not in td_dies:
+                        continue
+
+                    kind_ch = chr(kind_b)
+                    if kind_b in (84, 69):
+                        try:
+                            key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                        except ValueError:
+                            continue
+                        die = die_map.get(key)
+                        if die is None:
+                            continue
+                        body_text = body_bytes.decode("latin-1")
+                        occ_key = (die.x, die.y, kind_ch, body_text)
+                        occ = occ_counts.get(occ_key, 0)
+                        occ_counts[occ_key] = occ + 1
+                        site_matches.append(
+                            KeywordLineMatch(
+                                die=die,
+                                kind=kind_ch,
+                                line_text=body_text,
+                                occ_index=occ,
+                                file_offset=line_start,
+                            )
+                        )
+                    elif include_shot_headers and raw[2:16] == b"----:----,----":
+                        body_text = body_bytes.decode("latin-1")
+                        for die in td_dies[td]:
+                            occ_key = (die.x, die.y, kind_ch, body_text)
+                            occ = occ_counts.get(occ_key, 0)
+                            occ_counts[occ_key] = occ + 1
+                            site_matches.append(
+                                KeywordLineMatch(
+                                    die=die,
+                                    kind=kind_ch,
+                                    line_text=body_text,
+                                    occ_index=occ,
+                                    file_offset=line_start,
+                                )
+                            )
+
+                    if len(site_matches) > max_matches:
+                        truncated = True
+                        break
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+
+            with lock:
+                sites_done += 1
+                total_found += len(site_matches)
+                if total_found > max_matches:
+                    truncated = True
+                if progress_cb is not None:
+                    progress_cb(sites_done, total_sites, min(total_found, max_matches))
+            return site, site_matches
+
+        per_site_results: dict[int, list[KeywordLineMatch]] = {}
+        workers = min(2, max(1, total_sites))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for site, s_matches in pool.map(
+                lambda pair: _scan_site(pair[0], pair[1]),
+                sorted(by_site.items()),
+            ):
+                per_site_results[site] = s_matches
+
+        all_matches: list[KeywordLineMatch] = []
+        for site in sorted(per_site_results):
+            all_matches.extend(per_site_results[site])
+        if len(all_matches) > max_matches:
+            all_matches = all_matches[:max_matches]
+            truncated = True
+
+        matched_coords = {(m.die.x, m.die.y) for m in all_matches}
+        return WaferKeywordScanResult(
+            keyword=kw,
+            matches=all_matches,
+            total_dies=total_dies,
+            matched_die_count=len(matched_coords),
+            elapsed_sec=time.perf_counter() - t0,
+            truncated=truncated,
+            cancelled=cancelled,
+        )
+
+    def extract_die_and_locate_line(
+        self,
+        site: int,
+        sysdut: int,
+        x: int,
+        y: int,
+        shot: int,
+        *,
+        target_text: str,
+        target_kind: str | None = None,
+        occ_index: int = 0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[DatalogExtractResult, int | None]:
+        """Extract single-die datalog and return 1-based line number matching target line."""
+        res = self.extract_die(
+            site,
+            sysdut,
+            x,
+            y,
+            shot,
+            include_shot_headers=True,
+            strip_prefix=True,
+            cancel_check=cancel_check,
+        )
+        located = locate_matching_line(
+            res.lines,
+            res.line_kinds,
+            target_text,
+            target_kind=target_kind,
+            occ_index=occ_index,
+        )
+        return res, located
+
+    def scan_efa_wafer(
+        self,
+        dies: Iterable[Die],
+        keyword: str = "FAIL *",
+        *,
+        case_sensitive: bool = False,
+        max_matches: int = 200_000,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int, int], None] | None = None,
+    ) -> WaferEfaScanResult:
+        """Scan dies for wildcard keyword lines and pair each hit with its nearest upward #### header."""
+        t0 = time.perf_counter()
+        kw_display = keyword.strip()
+        target_dies = [d for d in dies if d.site > 0]
+        total_dies = len(target_dies)
+        if not kw_display or total_dies == 0:
+            return WaferEfaScanResult(
+                keyword=kw_display,
+                matches=[],
+                total_dies=total_dies,
+                matched_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+
+        try:
+            _core_pat, kw_re = compile_wildcard_bytes(kw_display, case_sensitive=case_sensitive)
+            anchor = _extract_wildcard_anchor(kw_display)
+        except (UnicodeEncodeError, ValueError):
+            return WaferEfaScanResult(
+                keyword=kw_display,
+                matches=[],
+                total_dies=total_dies,
+                matched_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+
+        by_site: dict[int, list[Die]] = {}
+        for d in target_dies:
+            by_site.setdefault(d.site, []).append(d)
+
+        total_sites = len(by_site)
+        lock = threading.Lock()
+        sites_done = 0
+        total_found = 0
+        truncated = False
+        cancelled = False
+
+        if progress_cb is not None:
+            progress_cb(0, total_sites, 0)
+
+        def _scan_site(site: int, site_dies: list[Die]) -> tuple[int, list[EfaLineMatch]]:
+            nonlocal sites_done, total_found, truncated, cancelled
+            site_matches: list[EfaLineMatch] = []
+            if (cancel_check is not None and cancel_check()) or truncated:
+                with lock:
+                    sites_done += 1
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, min(total_found, max_matches))
+                return site, site_matches
+
+            try:
+                site_path = locate_site_datalog(self.search_dir, self.lot, site)
+            except FileNotFoundError:
+                with lock:
+                    sites_done += 1
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, min(total_found, max_matches))
+                return site, site_matches
+
+            die_map: dict[tuple[int, int, int, int], Die] = {}
+            td_set: set[int] = set()
+            for d in site_dies:
+                td = d.shot + 1
+                die_map[(d.sysdut, d.x, d.y, td)] = d
+                td_set.add(td)
+
+            # Use shot-span subset optimization when all target shots are indexed and strict subset
+            spans: list[tuple[int, int]] | None = None
+            size = site_path.stat().st_size
+            if size > 0:
+                idx = self.index_site(site)
+                if idx.td_spans and len(td_set) < len(idx.td_spans) and all(t in idx.td_spans for t in td_set):
+                    spans = [sp for t in td_set for sp in idx.td_spans[t]]
+
+            last_shot_header: dict[int, str] = {}
+            last_die_header: dict[tuple[int, int, int, int], str] = {}
+            occ_counts: dict[tuple[int, int, str, str], int] = {}
+
+            if size > 0:
+                for line_start, raw in _iter_chunked_dual_find_lines(
+                    site_path,
+                    b"####",
+                    anchor,
+                    case_sensitive_b=case_sensitive,
+                    cancel_check=lambda: (
+                        truncated or (cancel_check is not None and cancel_check())
+                    ),
+                    spans=spans,
+                ):
+                    hdr = _parse_datalog_line_header(raw)
+                    if hdr is None:
+                        continue
+                    kind_b, td = hdr
+                    if td not in td_set:
+                        continue
+                    body_bytes = raw[21:]
+
+                    if _EFA_HEADER_RE.search(body_bytes):
+                        hdr_text = body_bytes.decode("latin-1").strip()
+                        if kind_b in (71, 66, 70) and raw[2:16] == b"----:----,----":
+                            last_shot_header[td] = hdr_text
+                            stale = [k for k in last_die_header if k[3] == td]
+                            for k in stale:
+                                del last_die_header[k]
+                        elif kind_b in (84, 69):
+                            try:
+                                hkey = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            except ValueError:
+                                hkey = None
+                            if hkey is not None and hkey in die_map:
+                                last_die_header[hkey] = hdr_text
+
+                    if kind_b in (84, 69) and kw_re.search(body_bytes) is not None:
+                        try:
+                            key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                        except ValueError:
+                            continue
+                        die = die_map.get(key)
+                        if die is None:
+                            continue
+                        body_text = body_bytes.decode("latin-1")
+                        header_str = last_die_header.get(key) or last_shot_header.get(td, "")
+                        kind_ch = chr(kind_b)
+                        occ_key = (die.x, die.y, kind_ch, body_text)
+                        occ = occ_counts.get(occ_key, 0)
+                        occ_counts[occ_key] = occ + 1
+                        site_matches.append(
+                            EfaLineMatch(
+                                die=die,
+                                kind=kind_ch,
+                                test_header=header_str,
+                                line_text=body_text,
+                                occ_index=occ,
+                                file_offset=line_start,
+                            )
+                        )
+                        if len(site_matches) > max_matches:
+                            truncated = True
+                            break
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+
+            with lock:
+                sites_done += 1
+                total_found += len(site_matches)
+                if total_found > max_matches:
+                    truncated = True
+                if progress_cb is not None:
+                    progress_cb(sites_done, total_sites, min(total_found, max_matches))
+            return site, site_matches
+
+        per_site_results: dict[int, list[EfaLineMatch]] = {}
+        workers = min(2, max(1, total_sites))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for site, s_matches in pool.map(
+                lambda pair: _scan_site(pair[0], pair[1]),
+                sorted(by_site.items()),
+            ):
+                per_site_results[site] = s_matches
+
+        all_matches: list[EfaLineMatch] = []
+        for site in sorted(per_site_results):
+            all_matches.extend(per_site_results[site])
+        all_matches.sort(key=lambda m: (m.die.site, m.die.x, m.die.y, m.file_offset))
+        if len(all_matches) > max_matches:
+            all_matches = all_matches[:max_matches]
+            truncated = True
+
+        matched_coords = {(m.die.x, m.die.y) for m in all_matches}
+        return WaferEfaScanResult(
+            keyword=kw_display,
+            matches=all_matches,
+            total_dies=total_dies,
+            matched_die_count=len(matched_coords),
+            elapsed_sec=time.perf_counter() - t0,
+            truncated=truncated,
+            cancelled=cancelled,
+        )

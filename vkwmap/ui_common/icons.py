@@ -155,6 +155,10 @@ _ICONS: dict[str, str] = {
         '<path d="m9 9 6 6M15 9l-6 6"/>'
     ),
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "search_fa": (
+        '<circle cx="10.5" cy="10.5" r="6.5"/>'
+        '<path d="m15.5 15.5 5 5"/>'
+    ),
 }
 
 

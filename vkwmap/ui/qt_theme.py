@@ -52,7 +52,7 @@ QMainWindow, QDialog, QWidget {{
     background-color: {theme.bg_app};
     color: {theme.text_primary};
     font-family: "Segoe UI", "Tahoma", sans-serif;
-    font-size: 12px;
+    font-size: 9pt;
 }}
 QMenuBar {{
     background-color: {theme.bg_surface};
@@ -114,7 +114,7 @@ QScrollArea#rightScroll, QWidget#rightScrollBody {{
 }}
 QLabel#brandTitle {{
     color: {theme.text_primary};
-    font-size: 16px;
+    font-size: 12pt;
     font-weight: 700;
     background: transparent;
 }}
@@ -124,49 +124,49 @@ QLabel#brandBadge {{
     border: 1px solid {theme.accent};
     border-radius: 4px;
     padding: 1px 6px;
-    font-size: 10px;
+    font-size: 8pt;
     font-weight: 700;
 }}
 QLabel#brandSub {{
     color: {theme.text_secondary};
     font-family: "Consolas", monospace;
-    font-size: 11px;
+    font-size: 8.5pt;
     background: transparent;
 }}
 QLabel#cardTitle {{
     color: {theme.text_muted};
-    font-size: 10px;
+    font-size: 8pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#kpiLabel {{
     color: {theme.text_muted};
-    font-size: 9px;
+    font-size: 7pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#kpiValue {{
     font-family: "Consolas", monospace;
-    font-size: 13px;
+    font-size: 10pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#inspectorKey {{
     color: {theme.text_secondary};
-    font-size: 11px;
+    font-size: 8.5pt;
     background: transparent;
 }}
 QLabel#inspectorVal {{
     color: {theme.text_primary};
     font-family: "Consolas", monospace;
-    font-size: 12px;
+    font-size: 9pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#inspectorMeta {{
     color: {theme.text_secondary};
     font-family: "Consolas", monospace;
-    font-size: 11px;
+    font-size: 8.5pt;
     background: transparent;
 }}
 QPushButton {{
@@ -256,7 +256,7 @@ QStatusBar {{
     color: {theme.text_secondary};
     border-top: 1px solid {theme.border};
     font-family: "Consolas", monospace;
-    font-size: 11px;
+    font-size: 8.5pt;
 }}
 QProgressBar {{
     background-color: {theme.bg_surface_alt};

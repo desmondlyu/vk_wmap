@@ -4,8 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor, QTextDocument
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QKeySequence,
+    QShortcut,
+    QTextCursor,
+    QTextDocument,
+    QTextFormat,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -15,17 +24,21 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTextEdit,
     QVBoxLayout,
 )
 
 from ..core.model import Die
-from ..datalog.index import DatalogExtractResult
+from ..datalog.index import DatalogExtractResult, locate_matching_line
 from ..ui_common.theme import DARK_THEME, ThemeTokens
+from .keyword_fa_dialogs import DieKeywordMatchesDialog, KeywordFAPromptDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon
 
 
 class DatalogDialog(QDialog):
     """Single-die datalog viewer matching VK_WMap.exe layout (no Orig headers toggle)."""
+
+    closed = Signal(object)
 
     def __init__(
         self,
@@ -39,7 +52,16 @@ class DatalogDialog(QDialog):
         self._result = result
         self._die = die
         self._theme = theme
+        self._match_dialogs: list[DieKeywordMatchesDialog] = []
+        self._closed_emitted = False
 
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
         self.setWindowTitle(result.window_title())
         self.setWindowIcon(svg_qicon("export_html_log", theme=theme, size=20))
         self.resize(900, 620)
@@ -70,6 +92,8 @@ class DatalogDialog(QDialog):
         self.btn_next.setToolTip("Find Next (F3)")
         self.btn_prev = QPushButton("", self)
         self.btn_prev.setToolTip("Find Previous (F2)")
+        self.btn_search_lines = QPushButton("", self)
+        self.btn_search_lines.setToolTip("List all keyword-matching lines in this die")
         self.btn_home = QPushButton("Home", self)
         self.btn_home.setToolTip("Go to Home of the text (Ctrl+Home)")
         self.btn_end = QPushButton("End", self)
@@ -81,6 +105,7 @@ class DatalogDialog(QDialog):
             (self.btn_exit, "exit"),
             (self.btn_next, "find_next"),
             (self.btn_prev, "find_prev"),
+            (self.btn_search_lines, "search_fa"),
             (self.btn_home, "home"),
             (self.btn_end, "end"),
         )
@@ -88,7 +113,14 @@ class DatalogDialog(QDialog):
             btn.setIcon(svg_qicon(icon_name, theme=theme, size=18))
             btn.setIconSize(QSize(18, 18))
 
-        for btn in (self.btn_copy, self.btn_save, self.btn_exit, self.btn_next, self.btn_prev):
+        for btn in (
+            self.btn_copy,
+            self.btn_save,
+            self.btn_exit,
+            self.btn_next,
+            self.btn_prev,
+            self.btn_search_lines,
+        ):
             btn.setFixedSize(36, 34)
         for btn in (self.btn_home, self.btn_end):
             btn.setFixedSize(78, 24)
@@ -106,6 +138,7 @@ class DatalogDialog(QDialog):
         controls.addWidget(self.search_edit, 1)
         controls.addWidget(self.btn_next)
         controls.addWidget(self.btn_prev)
+        controls.addWidget(self.btn_search_lines)
         controls.addLayout(nav_stack)
         layout.addLayout(controls)
 
@@ -114,6 +147,7 @@ class DatalogDialog(QDialog):
         self.btn_exit.clicked.connect(self.close)
         self.btn_next.clicked.connect(self.find_next)
         self.btn_prev.clicked.connect(self.find_prev)
+        self.btn_search_lines.clicked.connect(lambda: self.open_keyword_matches())
         self.btn_home.clicked.connect(self.go_home)
         self.btn_end.clicked.connect(self.go_end)
         self.search_edit.returnPressed.connect(self.find_next)
@@ -176,3 +210,118 @@ class DatalogDialog(QDialog):
         cursor = self.editor.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.editor.setTextCursor(cursor)
+
+    def jump_to_line(self, line_no: int) -> None:
+        """Scroll to 1-based `line_no`, center viewport on it, and highlight it."""
+        doc = self.editor.document()
+        total_blocks = max(1, doc.blockCount())
+        target = max(1, min(total_blocks, line_no))
+        block = doc.findBlockByNumber(target - 1)
+        if not block.isValid():
+            return
+        cursor = QTextCursor(block)
+        self.editor.setTextCursor(cursor)
+        self.editor.centerCursor()
+
+        sel = QTextEdit.ExtraSelection()
+        sel.cursor = cursor
+        sel.format.setBackground(QColor(self._theme.accent_dim))
+        sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        self.editor.setExtraSelections([sel])
+
+    def locate_match_line(
+        self,
+        target_text: str,
+        occ_index: int = 0,
+        *,
+        target_kind: str | None = None,
+    ) -> int | None:
+        """Find 1-based line number of `(target_kind, target_text)` at `occ_index`."""
+        return locate_matching_line(
+            self._result.lines,
+            self._result.line_kinds,
+            target_text,
+            target_kind=target_kind,
+            occ_index=occ_index,
+        )
+
+    def open_keyword_matches(
+        self,
+        keyword: str | None = None,
+        *,
+        case_sensitive: bool = False,
+    ) -> DieKeywordMatchesDialog | None:
+        """Search current die lines for a keyword and list every match in a popup window."""
+        kw = (keyword if keyword is not None else self.search_edit.text()).strip()
+        if not kw:
+            prompt = KeywordFAPromptDialog(
+                title=f"Keyword Search — Die X:{self._die.x}, Y:{self._die.y}",
+                initial_keyword="",
+                theme=self._theme,
+                parent=self,
+            )
+            try:
+                if not prompt.exec():
+                    return None
+                kw = prompt.keyword
+                self.search_edit.setText(kw)
+            finally:
+                prompt.deleteLater()
+
+        if case_sensitive:
+            rows = [(idx, ln) for idx, ln in enumerate(self._result.lines, 1) if kw in ln]
+        else:
+            needle = kw.lower()
+            rows = [(idx, ln) for idx, ln in enumerate(self._result.lines, 1) if needle in ln.lower()]
+
+        if not rows:
+            QMessageBox.information(
+                self,
+                "Keyword Matches",
+                f"No lines matched '{kw}' in Die X:{self._die.x}, Y:{self._die.y}.",
+            )
+            return None
+
+        dlg = DieKeywordMatchesDialog(
+            self._die,
+            kw,
+            rows,
+            theme=self._theme,
+            parent=self,
+        )
+        dlg.lineSelected.connect(self._jump_and_focus)
+        dlg.finished.connect(
+            lambda _res, ref=dlg: self._match_dialogs.remove(ref)
+            if ref in self._match_dialogs
+            else None
+        )
+        self._match_dialogs.append(dlg)
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def _jump_and_focus(self, line_no: int) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.jump_to_line(line_no)
+
+    def _finalize_close(self) -> None:
+        if self._closed_emitted:
+            return
+        self._closed_emitted = True
+        for child in list(self._match_dialogs):
+            child.close()
+        self._match_dialogs.clear()
+        self.closed.emit(self)
+
+    def reject(self) -> None:
+        self._finalize_close()
+        super().reject()
+        self.deleteLater()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._finalize_close()
+        super().closeEvent(event)

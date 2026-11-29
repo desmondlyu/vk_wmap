@@ -369,7 +369,7 @@ class WaferMapWidget(QAbstractScrollArea):
             self.zoom_out()
             event.accept()
             return
-        if key in (Qt.Key.Key_Asterisk, Qt.Key.Key_Multiply):
+        if key in (Qt.Key.Key_Asterisk, Qt.Key.Key_multiply):
             self.zoom_all()
             event.accept()
             return

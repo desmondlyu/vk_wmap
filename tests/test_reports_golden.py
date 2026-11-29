@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from vkwmap.parsers.registry import load_wafer_map
-from vkwmap.reports.bin_per_site import render_bin_per_site
+from vkwmap.reports.bin_per_site import compute_bin_per_site, render_bin_per_site
 from vkwmap.reports.bin_summary import render_bin_summary
 from vkwmap.reports.csv_export import render_csv_map
 from vkwmap.reports.html_export import render_html_map, write_html_map_with_log
@@ -59,6 +59,13 @@ def test_synthetic_html_colors_and_bars(synthetic_wmd: Path) -> None:
 
 def test_bin_per_site_totals_and_html_w_log(synthetic_wmd: Path, tmp_path: Path) -> None:
     wm = load_wafer_map(synthetic_wmd, mode="compat")
+    matrix = compute_bin_per_site(wm)
+    assert matrix.sites == [1, 2]
+    assert matrix.grand_total == 25
+    assert 1 in matrix.pass_bins
+    assert sum(matrix.site_totals.values()) == 25
+    assert sum(matrix.bin_totals.values()) == 25
+
     per_site_txt = render_bin_per_site(wm)
     last_data_line = [l for l in per_site_txt.splitlines() if l.startswith("|   Total")][0]
     grand_total = int(last_data_line.strip("|").split("|")[-1].strip())
