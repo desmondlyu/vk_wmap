@@ -12,7 +12,6 @@ from PySide6.QtGui import (
     QKeySequence,
     QShortcut,
     QTextCursor,
-    QTextDocument,
     QTextFormat,
 )
 from PySide6.QtWidgets import (
@@ -33,6 +32,12 @@ from ..datalog.index import DatalogExtractResult, locate_matching_line
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .keyword_fa_dialogs import DieKeywordMatchesDialog, KeywordFAPromptDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon
+
+SEARCH_MATCH_BG = QColor("#FEF08A")
+SEARCH_MATCH_FG = QColor("#111827")
+SEARCH_ACTIVE_BG = QColor("#FFE600")
+SEARCH_ACTIVE_FG = QColor("#000000")
+_MAX_HIGHLIGHT_MATCHES = 2000
 
 
 class DatalogDialog(QDialog):
@@ -76,6 +81,9 @@ class DatalogDialog(QDialog):
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.editor.setFont(QFont("Consolas", 9))
         self.editor.setPlainText(result.text)
+        self._plain_text_lower: str = self.editor.toPlainText().lower()
+        self._active_search_needle: str = ""
+        self._active_match_span: tuple[int, int] | None = None
         layout.addWidget(self.editor, 1)
 
         controls = QHBoxLayout()
@@ -151,6 +159,7 @@ class DatalogDialog(QDialog):
         self.btn_home.clicked.connect(self.go_home)
         self.btn_end.clicked.connect(self.go_end)
         self.search_edit.returnPressed.connect(self.find_next)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
 
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("F3"), self, activated=self.find_next)
@@ -178,41 +187,124 @@ class DatalogDialog(QDialog):
             return
         Path(path).write_text(self.editor.toPlainText(), encoding="utf-8")
 
-    def find_next(self) -> None:
+    def _on_search_text_changed(self, text: str) -> None:
+        self._active_match_span = None
+        if text.lower() != self._active_search_needle:
+            self._active_search_needle = ""
+            self.editor.setExtraSelections([])
+
+    def _make_span_selection(
+        self, start: int, end: int, bg: QColor, fg: QColor
+    ) -> QTextEdit.ExtraSelection:
+        sel = QTextEdit.ExtraSelection()
+        cursor = QTextCursor(self.editor.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        sel.cursor = cursor
+        sel.format.setBackground(bg)
+        sel.format.setForeground(fg)
+        return sel
+
+    def _highlight_search_matches(
+        self, needle_lower: str, active_span: tuple[int, int]
+    ) -> None:
+        text_l = self._plain_text_lower
+        n_len = len(needle_lower)
+        text_len = len(text_l)
+        selections: list[QTextEdit.ExtraSelection] = []
+        if n_len > 0:
+            idx = 0
+            while len(selections) < _MAX_HIGHLIGHT_MATCHES:
+                pos = text_l.find(needle_lower, idx)
+                if pos < 0:
+                    break
+                end = min(text_len, pos + n_len)
+                selections.append(
+                    self._make_span_selection(pos, end, SEARCH_MATCH_BG, SEARCH_MATCH_FG)
+                )
+                idx = pos + n_len
+
+        act_start, act_end = active_span
+        act_start = max(0, min(text_len, act_start))
+        act_end = max(act_start, min(text_len, act_end))
+        selections.append(
+            self._make_span_selection(
+                act_start, act_end, SEARCH_ACTIVE_BG, SEARCH_ACTIVE_FG
+            )
+        )
+        self.editor.setExtraSelections(selections)
+
+    def _find_step(self, *, backward: bool) -> bool:
         needle = self.search_edit.text()
         if not needle:
-            return
-        if not self.editor.find(needle):
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-            self.editor.setTextCursor(cursor)
-            if not self.editor.find(needle):
-                QMessageBox.information(self, "Find", f"Not found: {needle}")
+            return False
+        needle_l = needle.lower()
+        text_l = self._plain_text_lower
+        cur_pos = self.editor.textCursor().position()
+
+        if backward:
+            bound = (
+                self._active_match_span[0]
+                if (
+                    self._active_search_needle == needle_l
+                    and self._active_match_span is not None
+                )
+                else cur_pos
+            )
+            pos = text_l.rfind(needle_l, 0, bound)
+            if pos < 0:
+                pos = text_l.rfind(needle_l)
+        else:
+            start_pos = (
+                self._active_match_span[1]
+                if (
+                    self._active_search_needle == needle_l
+                    and self._active_match_span is not None
+                )
+                else cur_pos
+            )
+            pos = text_l.find(needle_l, start_pos)
+            if pos < 0:
+                pos = text_l.find(needle_l, 0)
+
+        if pos < 0:
+            self._active_search_needle = ""
+            self._active_match_span = None
+            self.editor.setExtraSelections([])
+            QMessageBox.information(self, "Find", f"Not found: {needle}")
+            return False
+
+        span = (pos, pos + len(needle_l))
+        self._active_search_needle = needle_l
+        self._active_match_span = span
+        cursor = self.editor.textCursor()
+        cursor.setPosition(pos)
+        self.editor.setTextCursor(cursor)
+        self.editor.centerCursor()
+        self._highlight_search_matches(needle_l, span)
+        return True
+
+    def find_next(self) -> None:
+        self._find_step(backward=False)
 
     def find_prev(self) -> None:
-        needle = self.search_edit.text()
-        if not needle:
-            return
-        flags = QTextDocument.FindFlag.FindBackward
-        if not self.editor.find(needle, flags):
-            cursor = self.editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            self.editor.setTextCursor(cursor)
-            if not self.editor.find(needle, flags):
-                QMessageBox.information(self, "Find", f"Not found: {needle}")
+        self._find_step(backward=True)
 
     def go_home(self) -> None:
+        self._active_match_span = None
         cursor = self.editor.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         self.editor.setTextCursor(cursor)
 
     def go_end(self) -> None:
+        self._active_match_span = None
         cursor = self.editor.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         self.editor.setTextCursor(cursor)
 
     def jump_to_line(self, line_no: int) -> None:
         """Scroll to 1-based `line_no`, center viewport on it, and highlight it."""
+        self._active_match_span = None
         doc = self.editor.document()
         total_blocks = max(1, doc.blockCount())
         target = max(1, min(total_blocks, line_no))

@@ -53,6 +53,7 @@ from .keyword_fa_dialogs import (
     _MultiSelectDropdown,
     filter_dies_by_site_and_bin,
 )
+from .about_dialog import AboutMeDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
 from .report_charts import BinHistogramDialog, PerSiteHeatmapDialog
 from .wafer_list import WaferListDialog
@@ -591,6 +592,8 @@ class MainWindow(QMainWindow):
 
         m_view = mb.addMenu("&View")
         self.act_toggle_theme = m_view.addAction("Toggle Dark / Light Theme", self.toggle_theme)
+
+        self.act_about_me = mb.addAction("About Me", self.action_about_me)
 
     def _reg_action(self, action: QAction, icon_name: str) -> QAction:
         self._themed_icons.append((action, icon_name, 16))
@@ -1518,6 +1521,13 @@ class MainWindow(QMainWindow):
     def action_reset_colors(self) -> None:
         self.wafer_view.color_scheme.reset()
         self.wafer_view.viewport().update()
+
+    def action_about_me(self) -> None:
+        dlg = AboutMeDialog(self, theme=self._theme)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True

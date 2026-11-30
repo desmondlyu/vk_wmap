@@ -22,3 +22,6 @@ vkwmap = "vkwmap.__main__:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["vkwmap*"]
+
+[tool.setuptools.package-data]
+"vkwmap.ui_common" = ["assets/*.png"]

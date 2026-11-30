@@ -48,6 +48,7 @@ def test_svg_icons_valid_xml_and_qt_qicon(monkeypatch) -> None:
         "end",
         "theme_dark",
         "theme_light",
+        "about_me",
     ):
         assert expected in names
 

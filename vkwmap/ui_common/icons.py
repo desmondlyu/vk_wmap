@@ -159,6 +159,10 @@ _ICONS: dict[str, str] = {
         '<circle cx="10.5" cy="10.5" r="6.5"/>'
         '<path d="m15.5 15.5 5 5"/>'
     ),
+    "about_me": (
+        '<circle cx="12" cy="8.5" r="3.5"/>'
+        '<path d="M5.5 19.5a6.5 6.5 0 0 1 13 0"/>'
+    ),
 }
 
 

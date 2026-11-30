@@ -1005,3 +1005,148 @@ def test_efa_by_cat_site_card_and_results_dialog(
 
     win.close()
     app.processEvents()
+
+
+def test_about_me_toolbar_and_dialog(
+    synthetic_wmd: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from vkwmap.ui.about_dialog import (
+        AUTHOR_EMAIL,
+        AUTHOR_GITHUB,
+        AUTHOR_TEXT,
+        DEV_VERSION,
+        AboutMeDialog,
+    )
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    assert AUTHOR_TEXT == "PP32 YPLu(Desmond)"
+    assert DEV_VERSION == "1129_26"
+    assert AUTHOR_EMAIL == "yplu@winbond.com"
+    assert AUTHOR_GITHUB == "https://github.com/desmondlyu/"
+
+    app = QApplication.instance() or QApplication([])
+    for theme in (DARK_THEME, LIGHT_THEME):
+        dlg = AboutMeDialog(theme=theme)
+        assert AUTHOR_TEXT in dlg.author_lbl.text()
+        assert DEV_VERSION in dlg.version_lbl.text()
+        assert AUTHOR_EMAIL in dlg.mail_lbl.text()
+        assert AUTHOR_GITHUB in dlg.github_lbl.text()
+        assert dlg.mail_lbl.openExternalLinks() is True
+        assert dlg.github_lbl.openExternalLinks() is True
+        pix = dlg.avatar_lbl.pixmap()
+        assert pix is not None and not pix.isNull()
+        assert dlg.font().pointSize() > 0
+        dlg.deleteLater()
+
+    win = MainWindow(initial_file=synthetic_wmd)
+    win.resize(1180, 720)
+    win.show()
+    app.processEvents()
+    assert not hasattr(win, "btn_about_me")
+    assert win.act_about_me in win.menuBar().actions()
+    assert win.act_about_me.text() == "About Me"
+
+    opened: list[bool] = []
+
+    def _accept_modal() -> None:
+        w = QApplication.activeModalWidget()
+        if isinstance(w, AboutMeDialog):
+            opened.append(True)
+            w.accept()
+
+    QTimer.singleShot(25, _accept_modal)
+    win.act_about_me.trigger()
+    app.processEvents()
+    assert opened == [True]
+    win.close()
+    app.processEvents()
+
+
+def test_datalog_single_keyword_search_yellow_highlight(
+    synthetic_wmd: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from vkwmap.datalog.index import DatalogExtractResult
+    from vkwmap.ui.datalog_view import (
+        SEARCH_ACTIVE_BG,
+        SEARCH_ACTIVE_FG,
+        SEARCH_MATCH_BG,
+        SEARCH_MATCH_FG,
+        DatalogDialog,
+    )
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    die = wm.die_at(20, 20)
+    assert die is not None
+    lines = [
+        "START",
+        "Check A: PASS",
+        "Check B: FAIL voltage",
+        "Check C: Fail current",
+        "END",
+    ]
+    res = DatalogExtractResult(
+        sysdut=die.sysdut,
+        x=die.x,
+        y=die.y,
+        td=die.shot + 1,
+        source_file=synthetic_wmd,
+        lines=lines,
+        elapsed_sec=0.01,
+        byte_count=64,
+    )
+
+    info_calls: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _p, _t, msg: info_calls.append(msg),
+    )
+
+    for theme in (DARK_THEME, LIGHT_THEME):
+        dlg = DatalogDialog(res, die, theme=theme)
+        dlg.search_edit.setText("fail")
+
+        # 1st find_next -> line index 2 ("FAIL")
+        dlg.find_next()
+        sels = dlg.editor.extraSelections()
+        assert len(sels) == 3  # 2 all-matches + 1 active overlay
+        assert all(s.format.background().color() == SEARCH_MATCH_BG for s in sels[:-1])
+        assert all(s.format.foreground().color() == SEARCH_MATCH_FG for s in sels[:-1])
+        assert sels[-1].format.background().color() == SEARCH_ACTIVE_BG
+        assert sels[-1].format.foreground().color() == SEARCH_ACTIVE_FG
+        assert sels[-1].cursor.selectedText() == "FAIL"
+        assert dlg.editor.textCursor().hasSelection() is False
+        assert dlg.editor.textCursor().blockNumber() == 2
+
+        # 2nd find_next -> line index 3 ("Fail"), then wrap back to 2
+        dlg.find_next()
+        assert dlg.editor.extraSelections()[-1].cursor.selectedText() == "Fail"
+        assert dlg.editor.textCursor().blockNumber() == 3
+        dlg.find_next()
+        assert dlg.editor.textCursor().blockNumber() == 2
+
+        # find_prev wraps backward to line index 3
+        dlg.find_prev()
+        assert dlg.editor.extraSelections()[-1].cursor.selectedText() == "Fail"
+        assert dlg.editor.textCursor().blockNumber() == 3
+
+        # Clearing search box removes yellow highlights
+        dlg.search_edit.clear()
+        assert dlg.editor.extraSelections() == []
+
+        # Non-existent keyword notifies and keeps highlights cleared
+        dlg.search_edit.setText("NO_SUCH_KEYWORD")
+        dlg.find_next()
+        assert dlg.editor.extraSelections() == []
+        assert any("NO_SUCH_KEYWORD" in m for m in info_calls)
+
+        dlg.close()
+        app.processEvents()
