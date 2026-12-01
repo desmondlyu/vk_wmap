@@ -1,12 +1,13 @@
-"""Bin color repaint dialog with quick swatches and QColorDialog picker."""
+"""Bin color repaint dialog with R/G/B contrast palette and QColorDialog picker."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QColorDialog,
     QDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,15 +19,47 @@ from PySide6.QtWidgets import (
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .qt_theme import build_qt_stylesheet, svg_qicon
 
-_SWATCHES = (
-    "#00FF00",
-    "#00D4FF",
-    "#FFB020",
-    "#FF4D8D",
-    "#FFFFFF",
-    "#000000",
-    "#FF00FF",
-    "#38BDF8",
+PALETTE_LABELS: tuple[str, ...] = ("R", "G", "B", "BW")
+
+# 4 rows x 7 columns: first 3 rows place R/G/B primary colors at center (col 3)
+# flanked by 3 high-contrast hues on each side; row 4 provides a 7-step grayscale.
+PALETTE_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
+    (
+        ("#00FFFF", "Cyan"),
+        ("#009688", "Teal"),
+        ("#0284C7", "Cobalt"),
+        ("#FF0000", "Red (Base R)"),
+        ("#FF6D00", "Orange"),
+        ("#FFD600", "Gold"),
+        ("#A855F7", "Purple"),
+    ),
+    (
+        ("#FF00FF", "Magenta"),
+        ("#E11D48", "Crimson"),
+        ("#7C3AED", "Violet"),
+        ("#00FF00", "Green (Base G)"),
+        ("#F59E0B", "Amber"),
+        ("#0EA5E9", "Sky"),
+        ("#8B4513", "Brown"),
+    ),
+    (
+        ("#FFFF00", "Yellow"),
+        ("#FF5722", "Coral"),
+        ("#84CC16", "Lime"),
+        ("#0000FF", "Blue (Base B)"),
+        ("#EC4899", "Pink"),
+        ("#14B8A6", "Mint"),
+        ("#4F46E5", "Indigo"),
+    ),
+    (
+        ("#FFFFFF", "White"),
+        ("#E2E8F0", "Light Silver"),
+        ("#CBD5E1", "Cool Gray"),
+        ("#94A3B8", "Mid Gray"),
+        ("#64748B", "Slate Gray"),
+        ("#334155", "Charcoal"),
+        ("#000000", "Black"),
+    ),
 )
 
 
@@ -48,7 +81,7 @@ class ColorRepaintDialog(QDialog):
 
         self.setWindowTitle("Color Repaint")
         self.setWindowIcon(svg_qicon("palette", theme=theme, size=20))
-        self.resize(430, 260)
+        self.resize(510, 400)
         self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
@@ -62,8 +95,12 @@ class ColorRepaintDialog(QDialog):
         row_bin.addStretch(1)
         layout.addLayout(row_bin)
 
-        self.bg_edit = self._add_color_row(layout, "Back Color:", "#00D4FF", "Pick Back Color")
-        self.fg_edit = self._add_color_row(layout, "Text Color:", "#000000", "Pick Text Color")
+        self.bg_edit, self.bg_swatches = self._add_color_row(
+            layout, "Back Color:", "#00FFFF", "Pick Back Color"
+        )
+        self.fg_edit, self.fg_swatches = self._add_color_row(
+            layout, "Text Color:", "#000000", "Pick Text Color"
+        )
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -87,7 +124,7 @@ class ColorRepaintDialog(QDialog):
         label: str,
         initial: str,
         picker_title: str,
-    ) -> QLineEdit:
+    ) -> tuple[QLineEdit, list[QPushButton]]:
         row = QHBoxLayout()
         row.addWidget(QLabel(label, self))
         edit = QLineEdit(initial, self)
@@ -96,19 +133,45 @@ class ColorRepaintDialog(QDialog):
         row.addWidget(btn_pick)
         parent_layout.addLayout(row)
 
-        sw_row = QHBoxLayout()
-        sw_row.setSpacing(6)
-        for hx in _SWATCHES:
-            sw = QPushButton("", self)
-            sw.setFixedSize(24, 22)
-            sw.setToolTip(hx)
-            sw.setStyleSheet(
-                f"background-color: {hx}; border: 1px solid {self._theme.border}; border-radius: 4px;"
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 2)
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(4)
+        swatches: list[QPushButton] = []
+
+        for r_idx, (row_lbl_text, swatches_row) in enumerate(
+            zip(PALETTE_LABELS, PALETTE_ROWS)
+        ):
+            row_lbl = QLabel(row_lbl_text, self)
+            row_lbl.setFixedWidth(22)
+            row_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row_lbl.setStyleSheet(
+                f"font-size: 8pt; font-weight: 700; color: {self._theme.text_secondary};"
             )
-            sw.clicked.connect(lambda _checked=False, target=edit, val=hx: target.setText(val))
-            sw_row.addWidget(sw)
-        sw_row.addStretch(1)
-        parent_layout.addLayout(sw_row)
+            grid.addWidget(row_lbl, r_idx, 0)
+            for c_idx, (hx, name) in enumerate(swatches_row):
+                sw = QPushButton("", self)
+                sw.setFixedSize(30, 20)
+                sw.setToolTip(f"{name} ({hx})")
+                sw.setProperty("swatch_hex", hx)
+                is_rgb_base = r_idx < 3 and c_idx == 3
+                border = (
+                    f"2px solid {self._theme.text_primary}"
+                    if is_rgb_base
+                    else f"1px solid {self._theme.border}"
+                )
+                sw.setStyleSheet(
+                    f"background-color: {hx}; border: {border}; "
+                    "border-radius: 4px; padding: 0px;"
+                )
+                sw.clicked.connect(
+                    lambda _checked=False, target=edit, val=hx: target.setText(val)
+                )
+                grid.addWidget(sw, r_idx, c_idx + 1)
+                swatches.append(sw)
+
+        grid.setColumnStretch(8, 1)
+        parent_layout.addLayout(grid)
 
         def _pick() -> None:
             init_col = QColor(edit.text().strip() or initial)
@@ -121,7 +184,7 @@ class ColorRepaintDialog(QDialog):
                 edit.setText(chosen.name().upper())
 
         btn_pick.clicked.connect(_pick)
-        return edit
+        return edit, swatches
 
     def _on_apply(self) -> None:
         raw_bin = self.bin_edit.text().strip()

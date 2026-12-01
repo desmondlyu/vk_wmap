@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .qt_theme import build_qt_stylesheet, svg_qicon
 
@@ -21,9 +24,19 @@ AUTHOR_TEXT = "PP32 YPLu(Desmond)"
 DEV_VERSION = "1129_26"
 AUTHOR_EMAIL = "yplu@winbond.com"
 AUTHOR_GITHUB = "https://github.com/desmondlyu/"
-_AVATAR_ASSET = (
-    Path(__file__).resolve().parent.parent / "ui_common" / "assets" / "about_avatar.png"
-)
+
+
+def _resolve_avatar_asset() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "vkwmap" / "ui_common" / "assets" / "about_avatar.png"
+            if bundled.is_file():
+                return bundled
+    return Path(__file__).resolve().parent.parent / "ui_common" / "assets" / "about_avatar.png"
+
+
+_AVATAR_ASSET = _resolve_avatar_asset()
 
 # 24x24 pixel-art fallback sprite (middle-parted black hair, glasses, tank top,
 # orange/white towel, silver laptop) used only if the bundled PNG is missing.
@@ -80,7 +93,8 @@ def _build_fallback_pixel_image() -> QImage:
 
 def load_about_avatar_pixmap(size: int = 160) -> QPixmap:
     """Load the bundled pixel-art avatar PNG (or crisp pixel-art fallback) at size x size."""
-    img = QImage(str(_AVATAR_ASSET)) if _AVATAR_ASSET.is_file() else QImage()
+    asset = _resolve_avatar_asset()
+    img = QImage(str(asset)) if asset.is_file() else QImage()
     if img.isNull():
         img = _build_fallback_pixel_image()
     scaled = img.scaled(
@@ -104,9 +118,11 @@ class AboutMeDialog(QDialog):
         parent: QWidget | None = None,
         *,
         theme: ThemeTokens = DARK_THEME,
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._theme = theme
+        self._on_check_updates = on_check_updates
         self.setWindowTitle("About Me — VK_WMap")
         self.setModal(True)
         self.setMinimumWidth(500)
@@ -156,7 +172,9 @@ class AboutMeDialog(QDialog):
         )
         info_col.addWidget(self.author_lbl)
 
-        self.version_lbl = QLabel(f"開發版本：{DEV_VERSION}", card)
+        self.version_lbl = QLabel(
+            f"版本：v{__version__}（開發版 {DEV_VERSION}）", card
+        )
         self.version_lbl.setStyleSheet(
             f"font-size: 9.5pt; color: {theme.text_secondary}; border: none;"
         )
@@ -191,6 +209,12 @@ class AboutMeDialog(QDialog):
         root.addWidget(card)
 
         btn_row = QHBoxLayout()
+        self.btn_check_update = QPushButton("Check for Updates", self)
+        self.btn_check_update.setIcon(svg_qicon("reload", theme=theme))
+        self.btn_check_update.setFixedHeight(30)
+        self.btn_check_update.setEnabled(on_check_updates is not None)
+        self.btn_check_update.clicked.connect(self._handle_check_updates)
+        btn_row.addWidget(self.btn_check_update)
         btn_row.addStretch(1)
         self.btn_close = QPushButton("Close", self)
         self.btn_close.setIcon(svg_qicon("close", theme=theme))
@@ -200,3 +224,9 @@ class AboutMeDialog(QDialog):
         self.btn_close.clicked.connect(self.accept)
         btn_row.addWidget(self.btn_close)
         root.addLayout(btn_row)
+
+    def _handle_check_updates(self) -> None:
+        cb = self._on_check_updates
+        self.accept()
+        if cb is not None:
+            cb()

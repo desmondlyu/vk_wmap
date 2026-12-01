@@ -1150,3 +1150,134 @@ def test_datalog_single_keyword_search_yellow_highlight(
 
         dlg.close()
         app.processEvents()
+
+
+def test_color_repaint_dialog_rgb_contrast_palette(monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from vkwmap.ui.color_repaint_dialog import PALETTE_ROWS, ColorRepaintDialog
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    assert len(PALETTE_ROWS) == 4
+    assert all(len(row) == 7 for row in PALETTE_ROWS)
+    all_hex = [hx for row in PALETTE_ROWS for hx, _name in row]
+    assert len(set(all_hex)) == 28
+    assert [row[3][0] for row in PALETTE_ROWS[:3]] == ["#FF0000", "#00FF00", "#0000FF"]
+    assert PALETTE_ROWS[3][0][0] == "#FFFFFF"
+    assert PALETTE_ROWS[3][-1][0] == "#000000"
+
+    app = QApplication.instance() or QApplication([])
+    for theme in (DARK_THEME, LIGHT_THEME):
+        dlg = ColorRepaintDialog(3, theme=theme)
+        assert dlg.bg_edit.text() == "#00FFFF"
+        assert dlg.fg_edit.text() == "#000000"
+        assert len(dlg.bg_swatches) == 28
+        assert len(dlg.fg_swatches) == 28
+        assert dlg.font().pointSize() > 0
+
+        red_bg_btn = next(
+            b for b in dlg.bg_swatches if b.property("swatch_hex") == "#FF0000"
+        )
+        white_fg_btn = next(
+            b for b in dlg.fg_swatches if b.property("swatch_hex") == "#FFFFFF"
+        )
+        red_bg_btn.click()
+        white_fg_btn.click()
+        dlg._on_apply()
+        assert dlg.result_bin == 3
+        assert dlg.result_bg == "#FF0000"
+        assert dlg.result_fg == "#FFFFFF"
+        dlg.close()
+        app.processEvents()
+
+
+def test_update_dialog_and_manual_check_wiring(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from vkwmap.ui.about_dialog import AboutMeDialog
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui.update_dialog import UpdateDialog
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+    from vkwmap.updater import ReleaseInfo, UpdateCheckResult
+
+    release = ReleaseInfo(
+        tag_name="v0.2.0",
+        name="VK_WMap v0.2.0",
+        body="- Added release auto-updater",
+        html_url="https://github.com/desmondlyu/vk_wmap/releases/tag/v0.2.0",
+        published_at="2026-12-01T08:00:00Z",
+        asset_name="VK_WMap_v0.2.0_win64.zip",
+        asset_url="https://ex/VK_WMap_v0.2.0_win64.zip",
+        asset_size=2048,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    for theme in (DARK_THEME, LIGHT_THEME):
+        udlg = UpdateDialog(release, "0.1.0", theme=theme)
+        assert "v0.1.0" in udlg.header_lbl.text()
+        assert "v0.2.0" in udlg.header_lbl.text()
+        assert "VK_WMap_v0.2.0_win64.zip" in udlg.asset_lbl.text()
+        assert udlg.font().pointSize() > 0
+        udlg.btn_skip.click()
+        assert udlg.skipped is True
+        udlg.deleteLater()
+
+    # Verify AboutMeDialog check-update callback wiring
+    called: list[bool] = []
+    adlg = AboutMeDialog(on_check_updates=lambda: called.append(True))
+    assert adlg.btn_check_update.isEnabled() is True
+    adlg.btn_check_update.click()
+    assert called == [True]
+    adlg.deleteLater()
+
+    # Verify MainWindow skips auto-prompt if skipped_version matches, but manual check shows dialog
+    win = MainWindow(initial_file=synthetic_wmd)
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win._settings.skipped_version = "v0.2.0"
+    avail = UpdateCheckResult(
+        status="update_available", current_version="0.1.0", release=release
+    )
+    win._on_update_check_done(avail, False)  # auto check -> skipped silently
+
+    # Manual check with up_to_date notifies via QMessageBox.information
+    info_msgs: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _p, _t, msg: info_msgs.append(msg),
+    )
+    win._on_update_check_done(
+        UpdateCheckResult(status="up_to_date", current_version="0.2.0"), True
+    )
+    assert any("0.2.0" in m for m in info_msgs)
+
+    # Auto check for a newer non-skipped tag saves skipped_version when user clicks Skip
+    release_new = ReleaseInfo(
+        tag_name="v0.3.0",
+        name="VK_WMap v0.3.0",
+        body="New features",
+        html_url="https://github.com/desmondlyu/vk_wmap/releases/tag/v0.3.0",
+        published_at="2026-12-01T09:00:00Z",
+        asset_name="VK_WMap_v0.3.0_win64.zip",
+        asset_url="https://ex/VK_WMap_v0.3.0_win64.zip",
+        asset_size=4096,
+    )
+    QTimer.singleShot(
+        25,
+        lambda: QApplication.activeModalWidget().btn_skip.click()
+        if isinstance(QApplication.activeModalWidget(), UpdateDialog)
+        else None,
+    )
+    win._on_update_check_done(
+        UpdateCheckResult(
+            status="update_available", current_version="0.1.0", release=release_new
+        ),
+        False,
+    )
+    app.processEvents()
+    assert win._settings.skipped_version == "v0.3.0"
+    win.close()
+    app.processEvents()

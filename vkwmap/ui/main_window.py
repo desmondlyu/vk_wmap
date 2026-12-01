@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 from collections import Counter
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QProcess, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -41,6 +43,8 @@ from ..reports.csv_export import write_csv_map
 from ..reports.naming import default_csv_name
 from ..settings import AppSettings
 from ..ui_common.theme import DARK_THEME, LIGHT_THEME, ThemeTokens, compute_wafer_kpis
+from ..updater import UpdateCheckResult, check_latest_release, is_frozen_build
+from .about_dialog import AboutMeDialog
 from .bin_filter import BinFilterDialog
 from .color_repaint_dialog import ColorRepaintDialog
 from .datalog_view import DatalogDialog
@@ -53,9 +57,9 @@ from .keyword_fa_dialogs import (
     _MultiSelectDropdown,
     filter_dies_by_site_and_bin,
 )
-from .about_dialog import AboutMeDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
 from .report_charts import BinHistogramDialog, PerSiteHeatmapDialog
+from .update_dialog import UpdateDialog
 from .wafer_list import WaferListDialog
 from .wafer_view import WaferMapWidget
 
@@ -76,6 +80,12 @@ class _FATaskSignals(QObject):
     failed = Signal(str)
 
 
+class _UpdateCheckSignals(QObject):
+    """Cross-thread signal delivering background release-check results."""
+
+    done = Signal(object, bool)
+
+
 class MainWindow(QMainWindow):
     """Primary VK_WMap PySide6 window with semiconductor ATE styling."""
 
@@ -92,6 +102,7 @@ class MainWindow(QMainWindow):
         self._shutdown_event = threading.Event()
         self._task_cancel_event = threading.Event()
         self._active_worker: threading.Thread | None = None
+        self._update_check_worker: threading.Thread | None = None
         self._busy = False
         self._inspected_coord: tuple[int, int] | None = None
         self._datalog_dialogs: dict[tuple[int, int, int, int], DatalogDialog] = {}
@@ -118,6 +129,7 @@ class MainWindow(QMainWindow):
 
         if initial_file is not None:
             self.open_file(initial_file)
+        QTimer.singleShot(1500, self._start_startup_update_check)
 
     def _is_shutting_down(self) -> bool:
         return self._closing or self._shutdown_event.is_set()
@@ -1523,11 +1535,100 @@ class MainWindow(QMainWindow):
         self.wafer_view.viewport().update()
 
     def action_about_me(self) -> None:
-        dlg = AboutMeDialog(self, theme=self._theme)
+        dlg = AboutMeDialog(
+            self,
+            theme=self._theme,
+            on_check_updates=lambda: QTimer.singleShot(
+                0, lambda: self._start_update_check(manual=True)
+            ),
+        )
         try:
             dlg.exec()
         finally:
             dlg.deleteLater()
+
+    def _start_startup_update_check(self) -> None:
+        if self._is_shutting_down():
+            return
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if os.environ.get("VKWMAP_DISABLE_UPDATE_CHECK") == "1":
+            return
+        self._start_update_check(manual=False)
+
+    def _start_update_check(self, *, manual: bool = False) -> None:
+        if self._is_shutting_down():
+            return
+        if self._update_check_worker is not None and self._update_check_worker.is_alive():
+            return
+        signals = _UpdateCheckSignals(self)
+        self._update_check_signals = signals
+        signals.done.connect(
+            self._on_update_check_done, Qt.ConnectionType.QueuedConnection
+        )
+
+        def _worker() -> None:
+            res = check_latest_release()
+            if not self._is_shutting_down():
+                signals.done.emit(res, manual)
+
+        self._update_check_worker = threading.Thread(
+            target=_worker, name="vkwmap-update-check", daemon=True
+        )
+        self._update_check_worker.start()
+
+    def _on_update_check_done(self, result_obj: object, manual: bool) -> None:
+        if self._is_shutting_down() or not isinstance(result_obj, UpdateCheckResult):
+            return
+        if result_obj.status == "update_available" and result_obj.release is not None:
+            rel = result_obj.release
+            if not manual and rel.tag_name == self._settings.skipped_version:
+                return
+            dlg = UpdateDialog(
+                rel,
+                result_obj.current_version,
+                theme=self._theme,
+                parent=self,
+            )
+            try:
+                dlg.exec()
+                if dlg.skipped:
+                    self._settings.skipped_version = rel.tag_name
+                    self._settings.save()
+                elif dlg.restart_requested:
+                    self._restart_after_update()
+            finally:
+                dlg.deleteLater()
+            return
+
+        if not manual:
+            return
+        if result_obj.status == "up_to_date":
+            QMessageBox.information(
+                self,
+                "Software Update",
+                f"目前已經是最新版本（v{result_obj.current_version}）。",
+            )
+        elif result_obj.status == "no_release":
+            QMessageBox.information(
+                self,
+                "Software Update",
+                f"目前版本：v{result_obj.current_version}\nGitHub 尚未發佈任何 Release。",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Software Update",
+                f"無法檢查更新：\n{result_obj.error}",
+            )
+
+    def _restart_after_update(self) -> None:
+        if not is_frozen_build():
+            QProcess.startDetached(sys.executable, ["-m", "vkwmap", *sys.argv[1:]])
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
@@ -1550,4 +1651,7 @@ class MainWindow(QMainWindow):
         worker = self._active_worker
         if worker is not None and worker.is_alive():
             worker.join(timeout=0.5)
+        upd_worker = self._update_check_worker
+        if upd_worker is not None and upd_worker.is_alive():
+            upd_worker.join(timeout=0.3)
         super().closeEvent(event)

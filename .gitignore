@@ -44,3 +44,19 @@ backups/
 .idea/
 .env
 .env.*
+
+# Reverse-engineering artifacts, legacy binaries & plan/memory docs
+re_evidence/
+VK_WMap.exe
+MSFLXGRD.OCX
+setup.bat
+how to install.txt
+*.exe
+*.ocx
+*.OCX
+MEMORY.md
+PLAN.md
+*_Plan.md
+*_plan.md
+*Plan*.md
+plans/
