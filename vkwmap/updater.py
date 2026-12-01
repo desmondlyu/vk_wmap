@@ -292,33 +292,43 @@ def build_windows_update_script(
         if args_str
         else f'start "" "{target_exe}"'
     )
+    # NOTE: `timeout` aborts the whole script when no console is attached, so waiting is
+    # done with `ping` (works headless). The old exe is always relaunched, even if the
+    # copy step failed, so the app never silently disappears; details go to the log.
     if is_zip_dir:
         copy_block = (
-            f'robocopy "{payload_path}" "{app_dir}" /E /R:5 /W:1 >nul\r\n'
-            f"if errorlevel 8 exit /b 1\r\n"
+            f'robocopy "{payload_path}" "{app_dir}" /E /R:5 /W:1 >> "%LOG%" 2>&1\r\n'
+            "set COPY_RC=%ERRORLEVEL%\r\n"
+            "echo [%TIME%] robocopy exit code=%COPY_RC% (>=8 means failed) >> \"%LOG%\"\r\n"
         )
     else:
         backup_exe = target_exe.with_suffix(".exe.bak")
         copy_block = (
             f'if exist "{target_exe}" copy /Y "{target_exe}" "{backup_exe}" >nul\r\n'
-            f'copy /Y "{payload_path}" "{target_exe}" >nul\r\n'
-            f"if errorlevel 1 exit /b 1\r\n"
+            f'copy /Y "{payload_path}" "{target_exe}" >> "%LOG%" 2>&1\r\n'
+            "set COPY_RC=%ERRORLEVEL%\r\n"
+            "echo [%TIME%] copy exit code=%COPY_RC% (non-zero means failed) >> \"%LOG%\"\r\n"
         )
 
     return (
         "@echo off\r\n"
         "setlocal\r\n"
+        'set "LOG=%TEMP%\\vkwmap_update.log"\r\n'
         f"set TARGET_PID={int(pid)}\r\n"
+        'echo [%DATE% %TIME%] update script started, waiting for PID %TARGET_PID% > "%LOG%"\r\n'
         "set RETRIES=0\r\n"
         ":wait_loop\r\n"
         'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul\r\n'
         "if errorlevel 1 goto do_copy\r\n"
         "set /a RETRIES+=1\r\n"
         "if %RETRIES% GEQ 30 goto do_copy\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
         "goto wait_loop\r\n"
         ":do_copy\r\n"
+        'echo [%TIME%] wait finished after %RETRIES% retries >> "%LOG%"\r\n'
+        "ping -n 3 127.0.0.1 >nul\r\n"
         f"{copy_block}"
+        'echo [%TIME%] relaunching application >> "%LOG%"\r\n'
         f"{relaunch_cmd}\r\n"
         f'rmdir /S /Q "{staging_dir}" >nul 2>&1\r\n'
         '(goto) 2>nul & del "%~f0"\r\n'
@@ -385,15 +395,27 @@ def apply_frozen_update(
         raise
 
     if not dry_run:
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
-        subprocess.Popen(
-            ["cmd.exe", "/C", str(script_path)],
-            creationflags=creation_flags,
-            close_fds=True,
-        )
+        launch_update_script(script_path)
     return script_path
+
+
+def launch_update_script(script_path: Path) -> subprocess.Popen:
+    """Start the updater `.cmd` headless and independent of the current process.
+
+    Do NOT use DETACHED_PROCESS here: with it `cmd.exe /C <script>` dies before running
+    the script (verified on Windows 11), so nothing is copied and the app never restarts.
+    """
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    return subprocess.Popen(
+        ["cmd.exe", "/C", str(script_path)],
+        creationflags=creation_flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
 
 
 def apply_git_source_update(repo_dir: Path) -> tuple[bool, str]:

@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
+import sys
+import time
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -17,6 +20,7 @@ from vkwmap.updater import (
     build_windows_update_script,
     check_latest_release,
     is_newer_version,
+    launch_update_script,
     parse_version,
     safe_extract_zip,
     select_release_asset,
@@ -176,6 +180,62 @@ def test_zip_extract_sha256_and_dry_run_update(tmp_path: Path) -> None:
     )
     assert "copy /Y" in single_cmd
     assert ".exe.bak" in single_cmd
+    assert "timeout" not in single_cmd  # aborts the script when no console is attached
+    assert "ping -n" in single_cmd
+    assert "vkwmap_update.log" in single_cmd
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows updater script")
+def test_update_script_e2e_waits_replaces_and_relaunches(tmp_path: Path) -> None:
+    app_dir = tmp_path / "install"
+    app_dir.mkdir()
+    (app_dir / "VK_WMap.INI").write_text("keep-me", encoding="utf-8")
+    (app_dir / "old.txt").write_text("old", encoding="utf-8")
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "old.txt").write_text("new", encoding="utf-8")
+    (payload / "added.txt").write_text("added", encoding="utf-8")
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    marker = tmp_path / "relaunched.txt"
+    writer = tmp_path / "marker_writer.py"
+    writer.write_text(
+        f"open(r'{marker}', 'w').write('ok')\n", encoding="utf-8"
+    )
+
+    # Stand-in for the running app: the script must wait until this process exits.
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    script_text = build_windows_update_script(
+        sleeper.pid,
+        payload,
+        app_dir,
+        Path(sys.executable),
+        is_zip_dir=True,
+        staging_dir=staging,
+        relaunch_args=[str(writer)],
+    )
+    script_path = staging / "apply_update.cmd"
+    script_path.write_text(script_text, encoding="utf-8", newline="")
+
+    # Real launch path used by apply_frozen_update (headless, no console attached).
+    launch_update_script(script_path)
+
+    time.sleep(1.5)
+    assert sleeper.poll() is None
+    assert (app_dir / "old.txt").read_text(encoding="utf-8") == "old"  # not copied early
+    assert not marker.exists()
+
+    deadline = time.time() + 40
+    while time.time() < deadline and not marker.exists():
+        time.sleep(0.5)
+    sleeper.wait(timeout=10)
+
+    assert marker.exists(), "application was not relaunched after update"
+    assert (app_dir / "old.txt").read_text(encoding="utf-8") == "new"
+    assert (app_dir / "added.txt").read_text(encoding="utf-8") == "added"
+    assert (app_dir / "VK_WMap.INI").read_text(encoding="utf-8") == "keep-me"
 
 
 def test_settings_skipped_version_roundtrip(tmp_path: Path) -> None:
