@@ -23,7 +23,10 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 if (Test-Path $ShaPath) { Remove-Item $ShaPath -Force }
 
 Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
-$Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
+$Hash = (python -c "import hashlib; f = open(r'$ZipPath', 'rb'); print(hashlib.file_digest(f, 'sha256').hexdigest()); f.close()").Trim()
+if (-not $Hash -or $LASTEXITCODE -ne 0) {
+    throw "Failed to compute SHA256 hash."
+}
 "$Hash  $ZipName" | Out-File -FilePath $ShaPath -Encoding ascii -NoNewline
 
 Write-Host "Created: $ZipPath"
