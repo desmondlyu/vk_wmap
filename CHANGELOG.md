@@ -1,9 +1,7 @@
 # Change Log
 
-## [Unreleased]
-- Per-Site 熱力圖新增總測試時間切換
-
 ## [v1.0.0] - 2026-12-03
+- Per-Site 熱力圖新增總測試時間切換
 - EFA 結果新增測項標題統計直方圖
 - Datalog 新增雜訊過濾與測項跳轉
 - Datalog 單行點選擷取全片參數分析圖
