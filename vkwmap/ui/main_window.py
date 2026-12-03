@@ -977,6 +977,7 @@ class MainWindow(QMainWindow):
         dlg = PerSiteHeatmapDialog(
             wm,
             self.wafer_view.bin_type,
+            dlog_store=self._dlog_store,
             theme=self._theme,
             parent=self,
         )

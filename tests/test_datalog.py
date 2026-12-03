@@ -408,3 +408,67 @@ def test_scan_efa_wafer_wildcard_and_upward_hash_header(tmp_path: Path) -> None:
     assert store.scan_efa_wafer([d1], "FAIL *", max_matches=2).truncated is False
     assert store.scan_efa_wafer([d1], "FAIL *", max_matches=1).truncated is True
     assert store.scan_efa_wafer([d1], "FAIL *", cancel_check=lambda: True).cancelled is True
+
+
+def test_scan_total_test_time_wafer_primary_and_fallback(tmp_path: Path) -> None:
+    from vkwmap.reports.bin_per_site import render_test_time_per_site
+
+    primary_dir = tmp_path / "primary"
+    primary_dir.mkdir()
+    (primary_dir / "TT_S0001.txt").write_text(
+        "\n".join(
+            [
+                "T:0001:0010,0020:001:STEP_1",
+                "F:----:----,----:001:Total Test Time = 807.907 (S)",
+                "T:0001:0012,0020:002:STEP_1",
+                "F:----:----,----:002:Total Test Time = 802.605 (S)",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    (primary_dir / "TT_S0002.txt").write_text(
+        "\n".join(
+            [
+                "T:0002:0014,0020:001:STEP_1",
+                "F:----:----,----:001:Total Test Time = 815.250 (S)",
+                "T:0002:0016,0020:002:STEP_1",
+                "F:----:----,----:002:Total Test Time = 800.100 (S)",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+    store = DatalogStore(search_dir=primary_dir, lot="TT")
+    mat = store.scan_total_test_time_wafer([1, 2, 99])  # Site 99 missing gracefully
+    assert mat.sites == [1, 2]
+    assert mat.shots == [1, 2]
+    assert mat.source == "Total Test Time"
+    assert mat.times[(1, 1)] == 807.907
+    assert mat.times[(2, 2)] == 800.1
+    assert mat.shot_min[1] == 807.907
+    assert mat.shot_max[1] == 815.25
+    assert abs(mat.grand_max_sum - (815.25 + 802.605)) < 1e-6
+
+    txt = render_test_time_per_site(mat)
+    assert "Total Test Time per Site (s)" in txt
+    assert "Shot1" in txt and "Site1" in txt and "Max" in txt and "Avg" in txt
+
+    # Fallback to E:...Current DUT Test Time when Total Test Time line is absent
+    fb_dir = tmp_path / "fallback"
+    fb_dir.mkdir()
+    (fb_dir / "FB_S0001.txt").write_text(
+        "\n".join(
+            [
+                "E:0001:0010,0020:001:DUT1, @Bin = 1, Current DUT Test Time = 611 (sec)",
+                "E:0002:0011,0020:001:DUT2, @Bin = 96, Current DUT Test Time = 662 (sec)",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    fb_store = DatalogStore(search_dir=fb_dir, lot="FB")
+    fb_mat = fb_store.scan_total_test_time_wafer([1])
+    assert fb_mat.source == "Current DUT Test Time"
+    assert fb_mat.times[(1, 1)] == 662.0

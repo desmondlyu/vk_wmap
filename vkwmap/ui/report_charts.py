@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -34,7 +35,14 @@ from PySide6.QtWidgets import (
 
 from ..core.colors import ColorScheme
 from ..core.model import BinType, WaferMap
-from ..reports.bin_per_site import PerSiteBinMatrix, compute_bin_per_site, render_bin_per_site
+from ..datalog.index import DatalogStore
+from ..reports.bin_per_site import (
+    PerSiteBinMatrix,
+    PerSiteTestTimeMatrix,
+    compute_bin_per_site,
+    render_bin_per_site,
+    render_test_time_per_site,
+)
 from ..reports.bin_summary import compute_bin_counts, render_bin_summary
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .qt_theme import build_qt_stylesheet, svg_qicon
@@ -70,8 +78,10 @@ _LIGHT_HEATMAP_STOPS: tuple[tuple[float, str], ...] = (
 )
 
 
-def _heatmap_color(ratio: float, theme: ThemeTokens) -> QColor:
-    if ratio <= 0.0:
+def _heatmap_color(
+    ratio: float, theme: ThemeTokens, *, zero_as_empty: bool = True
+) -> QColor:
+    if zero_as_empty and ratio <= 0.0:
         return QColor(theme.bg_surface_alt)
     t = max(0.0, min(1.0, ratio))
     stops = _DARK_HEATMAP_STOPS if theme.is_dark else _LIGHT_HEATMAP_STOPS
@@ -82,6 +92,23 @@ def _heatmap_color(ratio: float, theme: ThemeTokens) -> QColor:
             span = max(1e-9, t1 - t0)
             return _lerp_color(QColor(hex0), QColor(hex1), (t - t0) / span)
     return QColor(stops[-1][1])
+
+
+def _fmt_sec(val: float) -> str:
+    av = abs(val)
+    if av >= 1000.0:
+        return f"{val:,.1f}s"
+    if av >= 10.0:
+        return f"{val:.1f}s"
+    return f"{val:.2f}s"
+
+
+class _TimeScanSignals(QObject):
+    """Cross-thread signals for background Total Test Time scanning."""
+
+    progress = Signal(int, int)
+    finished = Signal(object)
+    failed = Signal(str)
 
 
 def _nice_ceil(val: int) -> int:
@@ -519,13 +546,14 @@ class _ColorbarLegend(QWidget):
 
 
 class _PerSiteHeatmapCanvas(QWidget):
-    """Clipped QPainter Site x Bin heatmap matrix with hover readout."""
+    """Clipped QPainter Site x Bin / Site x Shot Test Time heatmap matrix."""
 
     cellHovered = Signal(object)
 
     HEADER_W = 84
     HEADER_H = 40
     CELL_W = 66
+    TIME_CELL_W = 78
     CELL_H = 24
     PAD = 10
 
@@ -538,15 +566,22 @@ class _PerSiteHeatmapCanvas(QWidget):
     ) -> None:
         super().__init__(parent)
         self._matrix = matrix
+        self._mode: str = "bin"
         self._bins: list[int] = list(matrix.bins)
+        self._time_matrix: PerSiteTestTimeMatrix | None = None
+        self._time_status_msg: str = ""
         self._per_bin_norm = True
         self._show_pct = False
+        self._show_delta = False
         self._theme = theme
         self._hovered: tuple[int, int] | None = None
         self._col_max: dict[int, int] = {}
         self._global_max = 1
         self.setMouseTracking(True)
         self.set_options(self._bins, per_bin_norm=True, show_pct=False)
+
+    def _cell_w(self) -> int:
+        return self.TIME_CELL_W if self._mode == "time" else self.CELL_W
 
     def set_options(
         self,
@@ -555,6 +590,7 @@ class _PerSiteHeatmapCanvas(QWidget):
         per_bin_norm: bool,
         show_pct: bool,
     ) -> None:
+        self._mode = "bin"
         self._bins = bins
         self._per_bin_norm = per_bin_norm
         self._show_pct = show_pct
@@ -581,20 +617,58 @@ class _PerSiteHeatmapCanvas(QWidget):
         self.updateGeometry()
         self.update()
 
+    def set_time_mode(
+        self,
+        matrix: PerSiteTestTimeMatrix | None,
+        *,
+        per_shot_norm: bool,
+        show_delta: bool,
+        status_msg: str = "",
+    ) -> None:
+        self._mode = "time"
+        self._time_matrix = matrix
+        self._per_bin_norm = per_shot_norm
+        self._show_delta = show_delta
+        self._time_status_msg = status_msg
+        self._hovered = None
+
+        if matrix is not None and matrix.shots and matrix.sites:
+            n_cols = len(matrix.shots) + 1
+            n_rows = len(matrix.sites) + 1
+            w = max(560, self.PAD * 2 + self.HEADER_W + n_cols * self.TIME_CELL_W)
+            h = max(320, self.PAD * 2 + self.HEADER_H + n_rows * self.CELL_H)
+        else:
+            w, h = 560, 320
+        self.setFixedSize(w, h)
+        self.updateGeometry()
+        self.update()
+
     def cell_at_pos(self, pos: QPoint) -> tuple[int, int] | None:
-        if not self._bins or not self._matrix.sites:
-            return None
+        cw = self._cell_w()
         gx = pos.x() - (self.PAD + self.HEADER_W)
         gy = pos.y() - (self.PAD + self.HEADER_H)
         if gx < 0 or gy < 0:
             return None
-        col = gx // self.CELL_W
+        col = gx // cw
         row = gy // self.CELL_H
+        if self._mode == "time":
+            m = self._time_matrix
+            if m is None or not m.shots or not m.sites:
+                return None
+            if 0 <= row < len(m.sites) and 0 <= col < len(m.shots):
+                return (row, col)
+            return None
+        if not self._bins or not self._matrix.sites:
+            return None
         if 0 <= row < len(self._matrix.sites) and 0 <= col < len(self._bins):
             return (row, col)
         return None
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        if self._mode == "time":
+            self._paint_time_mode(event)
+            return
+
         p = QPainter(self)
         p.fillRect(event.rect(), QColor(self._theme.bg_surface))
 
@@ -739,6 +813,155 @@ class _PerSiteHeatmapCanvas(QWidget):
                 p.drawRect(hrect.adjusted(1, 1, -1, -1))
         p.end()
 
+    def _paint_time_mode(self, event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.fillRect(event.rect(), QColor(self._theme.bg_surface))
+
+        m = self._time_matrix
+        if m is None or not m.shots or not m.sites:
+            p.setPen(QColor(self._theme.text_muted))
+            p.setFont(QFont("Segoe UI", 11))
+            msg = self._time_status_msg or "No Site datalog Total Test Time records found for this wafer."
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
+            p.end()
+            return
+
+        cw = self.TIME_CELL_W
+        x0 = self.PAD + self.HEADER_W
+        y0 = self.PAD + self.HEADER_H
+        n_sites = len(m.sites)
+        n_shots = len(m.shots)
+        clip = event.rect()
+
+        border_pen = QPen(QColor(self._theme.border), 1.0)
+        hdr_bg = QColor(self._theme.bg_surface_alt)
+        hdr_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        cell_font = QFont("Consolas", 9)
+        total_font = QFont("Consolas", 9, QFont.Weight.Bold)
+
+        corner = QRect(self.PAD, self.PAD, self.HEADER_W, self.HEADER_H)
+        if corner.intersects(clip):
+            p.fillRect(corner, hdr_bg)
+            p.setPen(border_pen)
+            p.drawRect(corner)
+            p.setFont(hdr_font)
+            p.setPen(QColor(self._theme.text_secondary))
+            p.drawText(corner, Qt.AlignmentFlag.AlignCenter, "Site \\ Shot")
+
+        col_start = max(0, (clip.left() - x0) // cw)
+        col_end = min(n_shots, (clip.right() - x0) // cw)
+        row_start = max(0, (clip.top() - y0) // self.CELL_H)
+        row_end = min(n_sites, (clip.bottom() - y0) // self.CELL_H)
+
+        hovered_row = self._hovered[0] if self._hovered is not None else -1
+        hovered_col = self._hovered[1] if self._hovered is not None else -1
+        max_site_total = max(m.site_totals.values(), default=0.0)
+
+        for c in range(col_start, col_end + 1):
+            rect = QRect(x0 + c * cw, self.PAD, cw, self.HEADER_H)
+            if not rect.intersects(clip):
+                continue
+            p.fillRect(rect, hdr_bg)
+            p.setPen(border_pen)
+            p.drawRect(rect)
+            p.setFont(hdr_font)
+            if c < n_shots:
+                td = m.shots[c]
+                p.fillRect(
+                    QRect(rect.left() + 1, rect.bottom() - 3, rect.width() - 1, 3),
+                    QColor(self._theme.accent),
+                )
+                p.setPen(QColor(self._theme.accent if c == hovered_col else self._theme.text_primary))
+                p.drawText(rect.adjusted(2, 0, -2, -3), Qt.AlignmentFlag.AlignCenter, f"Shot {td}")
+            else:
+                p.setPen(QColor(self._theme.text_secondary))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Total")
+
+        for r in range(row_start, row_end + 1):
+            rect = QRect(self.PAD, y0 + r * self.CELL_H, self.HEADER_W, self.CELL_H)
+            if not rect.intersects(clip):
+                continue
+            p.fillRect(rect, hdr_bg)
+            p.setPen(border_pen)
+            p.drawRect(rect)
+            p.setFont(hdr_font)
+            if r < n_sites:
+                site = m.sites[r]
+                p.setPen(QColor(self._theme.accent if r == hovered_row else self._theme.text_primary))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"Site {site}")
+            else:
+                p.setPen(QColor(self._theme.text_secondary))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Max")
+
+        for r in range(row_start, min(n_sites, row_end + 1)):
+            site = m.sites[r]
+            site_tot = m.site_totals.get(site, 0.0)
+            cy = y0 + r * self.CELL_H
+            for c in range(col_start, col_end + 1):
+                rect = QRect(x0 + c * cw, cy, cw, self.CELL_H)
+                if not rect.intersects(clip):
+                    continue
+                if c < n_shots:
+                    td = m.shots[c]
+                    val = m.times.get((site, td))
+                    if val is None:
+                        p.fillRect(rect, QColor(self._theme.bg_surface))
+                        p.setPen(border_pen)
+                        p.drawRect(rect)
+                        p.setFont(cell_font)
+                        p.setPen(QColor(self._theme.text_muted))
+                        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "-")
+                    else:
+                        if self._per_bin_norm:
+                            lo = m.shot_min.get(td, val)
+                            hi = m.shot_max.get(td, val)
+                        else:
+                            lo = m.global_min
+                            hi = m.global_max
+                        ratio = ((val - lo) / (hi - lo)) if hi > lo else 0.5
+                        bg = _heatmap_color(ratio, self._theme, zero_as_empty=False)
+                        p.fillRect(rect, bg)
+                        p.setPen(border_pen)
+                        p.drawRect(rect)
+                        p.setFont(cell_font)
+                        p.setPen(_contrast_text(bg))
+                        if self._show_delta:
+                            delta = val - m.shot_min.get(td, val)
+                            txt = f"+{delta:.1f}s"
+                        else:
+                            txt = _fmt_sec(val)
+                        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, txt)
+                else:
+                    p.fillRect(rect, hdr_bg)
+                    p.setPen(border_pen)
+                    p.drawRect(rect)
+                    p.setFont(total_font)
+                    is_max_site = max_site_total > 0.0 and abs(site_tot - max_site_total) < 1e-6
+                    p.setPen(QColor(self._theme.fail_color if is_max_site else self._theme.text_primary))
+                    p.drawText(rect, Qt.AlignmentFlag.AlignCenter, _fmt_sec(site_tot))
+
+        if row_end >= n_sites:
+            ty = y0 + n_sites * self.CELL_H
+            for c in range(col_start, col_end + 1):
+                rect = QRect(x0 + c * cw, ty, cw, self.CELL_H)
+                if not rect.intersects(clip):
+                    continue
+                p.fillRect(rect, hdr_bg)
+                p.setPen(border_pen)
+                p.drawRect(rect)
+                p.setFont(total_font)
+                val = m.shot_max.get(m.shots[c], 0.0) if c < n_shots else m.grand_max_sum
+                p.setPen(QColor(self._theme.accent if c == n_shots else self._theme.text_primary))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, _fmt_sec(val))
+
+        if self._hovered is not None:
+            hr, hc = self._hovered
+            if 0 <= hr < n_sites and 0 <= hc < n_shots:
+                hrect = QRect(x0 + hc * cw, y0 + hr * self.CELL_H, cw, self.CELL_H)
+                p.setPen(QPen(QColor(self._theme.accent), 2.0))
+                p.drawRect(hrect.adjusted(1, 1, -1, -1))
+        p.end()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         hit = self.cell_at_pos(event.position().toPoint())
         if hit != self._hovered:
@@ -746,19 +969,44 @@ class _PerSiteHeatmapCanvas(QWidget):
             self.update()
         if hit is not None:
             r, c = hit
-            site = self._matrix.sites[r]
-            bin_id = self._bins[c]
-            cnt = self._matrix.counts.get((site, bin_id), 0)
-            site_tot = self._matrix.site_totals.get(site, 0)
-            bin_tot = self._matrix.bin_totals.get(bin_id, 0)
-            is_pass = bin_id in self._matrix.pass_bins
-            pct = (cnt * 100.0 / site_tot) if site_tot > 0 else 0.0
-            self.cellHovered.emit((site, bin_id, cnt, site_tot, bin_tot, is_pass))
-            QToolTip.showText(
-                event.globalPosition().toPoint(),
-                f"Site {site} / Bin {bin_id}: {cnt:,} dies ({pct:.1f}% of Site {site})",
-                self,
-            )
+            if self._mode == "time" and self._time_matrix is not None:
+                m = self._time_matrix
+                site = m.sites[r]
+                td = m.shots[c]
+                val = m.times.get((site, td))
+                if val is not None:
+                    s_min = m.shot_min.get(td, val)
+                    s_avg = m.shot_avg.get(td, val)
+                    s_max = m.shot_max.get(td, val)
+                    site_tot = m.site_totals.get(site, 0.0)
+                    delta = val - s_min
+                    self.cellHovered.emit(("time", site, td, val, s_min, s_avg, s_max, site_tot))
+                    QToolTip.showText(
+                        event.globalPosition().toPoint(),
+                        f"Site {site} / Shot {td}: {val:.2f}s (+{delta:.2f}s vs Shot min {s_min:.2f}s)",
+                        self,
+                    )
+                else:
+                    self.cellHovered.emit(("time_empty", site, td))
+                    QToolTip.showText(
+                        event.globalPosition().toPoint(),
+                        f"Site {site} / Shot {td}: No Total Test Time data",
+                        self,
+                    )
+            else:
+                site = self._matrix.sites[r]
+                bin_id = self._bins[c]
+                cnt = self._matrix.counts.get((site, bin_id), 0)
+                site_tot = self._matrix.site_totals.get(site, 0)
+                bin_tot = self._matrix.bin_totals.get(bin_id, 0)
+                is_pass = bin_id in self._matrix.pass_bins
+                pct = (cnt * 100.0 / site_tot) if site_tot > 0 else 0.0
+                self.cellHovered.emit((site, bin_id, cnt, site_tot, bin_tot, is_pass))
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    f"Site {site} / Bin {bin_id}: {cnt:,} dies ({pct:.1f}% of Site {site})",
+                    self,
+                )
         else:
             self.cellHovered.emit(None)
             QToolTip.hideText()
@@ -779,21 +1027,36 @@ class _PerSiteHeatmapCanvas(QWidget):
 
 
 class PerSiteHeatmapDialog(QDialog):
-    """Interactive Site x Bin Heatmap replacing the ASCII BinSummaryPerSite dialog."""
+    """Interactive Site x Bin & Site x Shot Total Test Time Heatmap dialog."""
 
     def __init__(
         self,
         wm: WaferMap,
         bin_type: BinType = BinType.DATA_BIN,
         *,
+        dlog_store: DatalogStore | None = None,
         theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._wm = wm
         self._bin_type = bin_type
+        self._dlog_store = dlog_store
         self._theme = theme
         self._matrix = compute_bin_per_site(wm, bin_type)
+        self._time_matrix: PerSiteTestTimeMatrix | None = None
+        self._time_loading = False
+        self._cancel_event = threading.Event()
+        self._time_signals = _TimeScanSignals(self)
+        self._time_signals.progress.connect(
+            self._on_time_progress, Qt.ConnectionType.QueuedConnection
+        )
+        self._time_signals.finished.connect(
+            self._on_time_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._time_signals.failed.connect(
+            self._on_time_failed, Qt.ConnectionType.QueuedConnection
+        )
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -811,11 +1074,7 @@ class PerSiteHeatmapDialog(QDialog):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
-        self.summary_lbl = QLabel(
-            f"Sites: {len(self._matrix.sites):,}  |  Bins: {len(self._matrix.bins)}  |  "
-            f"Total: {self._matrix.grand_total:,} dies",
-            self,
-        )
+        self.summary_lbl = QLabel(self._bin_summary_text(), self)
         self.summary_lbl.setObjectName("inspectorMeta")
         hdr.addWidget(self.summary_lbl, 1)
 
@@ -827,7 +1086,7 @@ class PerSiteHeatmapDialog(QDialog):
         self.display_combo = QComboBox(self)
         self.display_combo.addItems(["Count", "Site %"])
         self.filter_combo = QComboBox(self)
-        self.filter_combo.addItems(["All Bins", "Fail Only"])
+        self.filter_combo.addItems(["All Bins", "Fail Only", "Total Test Time"])
         for cb in (self.scale_combo, self.display_combo, self.filter_combo):
             cb.setFixedHeight(28)
             hdr.addWidget(cb)
@@ -868,26 +1127,170 @@ class PerSiteHeatmapDialog(QDialog):
         self.filter_combo.currentIndexChanged.connect(self._refresh)
         self.canvas.cellHovered.connect(self._on_cell_hovered)
         btn_png.clicked.connect(self._save_png)
-        btn_copy.clicked.connect(
-            lambda: QApplication.clipboard().setText(render_bin_per_site(self._wm, self._bin_type))
-        )
+        btn_copy.clicked.connect(self._copy_table)
         btn_save.clicked.connect(self._save_txt)
         btn_close.clicked.connect(self.close)
 
+    def _bin_summary_text(self) -> str:
+        return (
+            f"Sites: {len(self._matrix.sites):,}  |  Bins: {len(self._matrix.bins)}  |  "
+            f"Total: {self._matrix.grand_total:,} dies"
+        )
+
+    def _sync_mode_combos(self, is_time: bool) -> None:
+        scale_items = ["Per-Shot (Column)", "Global"] if is_time else ["Per-Bin (Column)", "Global"]
+        disp_items = ["Time (s)", "Delta (+s)"] if is_time else ["Count", "Site %"]
+        if [self.scale_combo.itemText(i) for i in range(self.scale_combo.count())] != scale_items:
+            idx = max(0, self.scale_combo.currentIndex())
+            self.scale_combo.blockSignals(True)
+            self.scale_combo.clear()
+            self.scale_combo.addItems(scale_items)
+            self.scale_combo.setCurrentIndex(min(idx, len(scale_items) - 1))
+            self.scale_combo.blockSignals(False)
+        if [self.display_combo.itemText(i) for i in range(self.display_combo.count())] != disp_items:
+            idx = max(0, self.display_combo.currentIndex())
+            self.display_combo.blockSignals(True)
+            self.display_combo.clear()
+            self.display_combo.addItems(disp_items)
+            self.display_combo.setCurrentIndex(min(idx, len(disp_items) - 1))
+            self.display_combo.blockSignals(False)
+
     def _refresh(self) -> None:
-        per_bin_norm = self.scale_combo.currentIndex() == 0
-        show_pct = self.display_combo.currentIndex() == 1
-        fail_only = self.filter_combo.currentIndex() == 1
+        per_col_norm = self.scale_combo.currentIndex() == 0
+        alt_disp = self.display_combo.currentIndex() == 1
+        mode_idx = self.filter_combo.currentIndex()
+
+        if mode_idx == 2:
+            self._sync_mode_combos(True)
+            self.setWindowTitle(f"{self._matrix.label} - Total Test Time per Site (Heatmap)")
+            if self._time_matrix is not None:
+                m = self._time_matrix
+                if m.shots:
+                    self.summary_lbl.setText(
+                        f"Sites: {len(m.sites):,}  |  Shots: {len(m.shots)}  |  "
+                        f"Max Sum: {m.grand_max_sum:,.1f}s  |  "
+                        f"Range: {m.global_min:.1f}–{m.global_max:.1f}s"
+                    )
+                else:
+                    self.summary_lbl.setText("Total Test Time: No site datalog timing records found.")
+                self.hover_lbl.setText("Hover over any cell to inspect Site / Shot Total Test Time")
+                self.canvas.set_time_mode(m, per_shot_norm=per_col_norm, show_delta=alt_disp)
+            elif not self._time_loading:
+                self._start_time_scan()
+            else:
+                self.canvas.set_time_mode(
+                    None,
+                    per_shot_norm=per_col_norm,
+                    show_delta=alt_disp,
+                    status_msg="Scanning Site datalogs for Total Test Time...",
+                )
+            return
+
+        self._sync_mode_combos(False)
+        self.setWindowTitle(f"{self._matrix.label} - Bin Summary per Site (Heatmap)")
+        self.summary_lbl.setText(self._bin_summary_text())
+        self.hover_lbl.setText("Hover over any cell to inspect Site / Bin count & ratio")
+        fail_only = mode_idx == 1
         bins = (
             [b for b in self._matrix.bins if b not in self._matrix.pass_bins]
             if fail_only
             else list(self._matrix.bins)
         )
-        self.canvas.set_options(bins, per_bin_norm=per_bin_norm, show_pct=show_pct)
+        self.canvas.set_options(bins, per_bin_norm=per_col_norm, show_pct=alt_disp)
+
+    def _start_time_scan(self) -> None:
+        store = self._dlog_store
+        if store is None:
+            store = DatalogStore(search_dir=self._wm.source.parent, lot=self._wm.lot)
+            self._dlog_store = store
+
+        req_sites = list(self._matrix.sites)
+        with store._lock:
+            cached = store._test_time_cache
+        if cached is not None and (not req_sites or set(req_sites).issubset(set(cached.sites))):
+            self._time_matrix = cached
+            self._refresh()
+            return
+
+        self._time_loading = True
+        self._cancel_event.clear()
+        total_n = len(req_sites)
+        self.summary_lbl.setText(f"Scanning Site datalogs for Total Test Time... (0/{total_n})")
+        self.hover_lbl.setText("Scanning Site datalog files...")
+        self.canvas.set_time_mode(
+            None,
+            per_shot_norm=self.scale_combo.currentIndex() == 0,
+            show_delta=self.display_combo.currentIndex() == 1,
+            status_msg=f"Scanning Site datalogs for Total Test Time... (0/{total_n})",
+        )
+
+        def _worker() -> None:
+            try:
+                matrix = store.scan_total_test_time_wafer(
+                    req_sites,
+                    progress_cb=lambda d, tot: self._time_signals.progress.emit(d, tot),
+                    cancel_check=self._cancel_event.is_set,
+                )
+                if not self._cancel_event.is_set():
+                    self._time_signals.finished.emit(matrix)
+            except Exception as exc:
+                if not self._cancel_event.is_set():
+                    self._time_signals.failed.emit(str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="vkwmap-time-scan").start()
+
+    def _on_time_progress(self, done: int, total: int) -> None:
+        if self._cancel_event.is_set() or not self._time_loading:
+            return
+        if self.filter_combo.currentIndex() == 2:
+            self.summary_lbl.setText(f"Scanning Site datalogs for Total Test Time... ({done}/{total})")
+            self.canvas.set_time_mode(
+                None,
+                per_shot_norm=self.scale_combo.currentIndex() == 0,
+                show_delta=self.display_combo.currentIndex() == 1,
+                status_msg=f"Scanning Site datalogs for Total Test Time... ({done}/{total})",
+            )
+
+    def _on_time_finished(self, matrix: object) -> None:
+        self._time_loading = False
+        if self._cancel_event.is_set():
+            return
+        if isinstance(matrix, PerSiteTestTimeMatrix):
+            self._time_matrix = matrix
+        if self.filter_combo.currentIndex() == 2:
+            self._refresh()
+
+    def _on_time_failed(self, msg: str) -> None:
+        self._time_loading = False
+        if self._cancel_event.is_set():
+            return
+        if self.filter_combo.currentIndex() == 2:
+            self.summary_lbl.setText(f"Total Test Time scan failed: {msg}")
+            self.canvas.set_time_mode(
+                None,
+                per_shot_norm=self.scale_combo.currentIndex() == 0,
+                show_delta=self.display_combo.currentIndex() == 1,
+                status_msg=f"Total Test Time scan failed: {msg}",
+            )
 
     def _on_cell_hovered(self, payload: object) -> None:
         if payload is None:
-            self.hover_lbl.setText("Hover over any cell to inspect Site / Bin count & ratio")
+            if self.filter_combo.currentIndex() == 2:
+                self.hover_lbl.setText("Hover over any cell to inspect Site / Shot Total Test Time")
+            else:
+                self.hover_lbl.setText("Hover over any cell to inspect Site / Bin count & ratio")
+            return
+        if isinstance(payload, tuple) and payload and payload[0] == "time":
+            _, site, td, val, s_min, s_avg, s_max, site_tot = payload
+            delta = val - s_min
+            self.hover_lbl.setText(
+                f"Site {site}  |  Shot {td}  |  Time: {val:.2f}s (+{delta:.2f}s vs min)  |  "
+                f"Shot Min/Avg/Max: {s_min:.1f}/{s_avg:.1f}/{s_max:.1f}s  |  Site Total: {site_tot:,.1f}s"
+            )
+            return
+        if isinstance(payload, tuple) and payload and payload[0] == "time_empty":
+            _, site, td = payload
+            self.hover_lbl.setText(f"Site {site}  |  Shot {td}  |  No Total Test Time data")
             return
         site, bin_id, cnt, site_tot, bin_tot, is_pass = payload
         status = "PASS" if is_pass else "FAIL"
@@ -897,22 +1300,46 @@ class PerSiteHeatmapDialog(QDialog):
             f"Site %: {pct:.2f}% ({cnt:,}/{site_tot:,})  |  Bin Total: {bin_tot:,}"
         )
 
+    def _table_text(self) -> str:
+        if self.filter_combo.currentIndex() == 2 and self._time_matrix is not None:
+            return render_test_time_per_site(self._time_matrix)
+        return render_bin_per_site(self._wm, self._bin_type)
+
+    def _copy_table(self) -> None:
+        QApplication.clipboard().setText(self._table_text())
+
     def _save_png(self) -> None:
+        default_name = (
+            "TotalTestTimePerSite_Heatmap.png"
+            if self.filter_combo.currentIndex() == 2
+            else "BinSummaryPerSite_Heatmap.png"
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Per-Site Heatmap Image",
-            "BinSummaryPerSite_Heatmap.png",
+            default_name,
             "PNG Files (*.png);;All Files (*.*)",
         )
         if path:
             self.canvas.render_to_pixmap().save(path, "PNG")
 
     def _save_txt(self) -> None:
+        is_time = self.filter_combo.currentIndex() == 2 and self._time_matrix is not None
+        default_name = "TotalTestTimePerSite.TXT" if is_time else "BinSummaryPerSite.TXT"
+        title = "Save Total Test Time per Site" if is_time else "Save Bin Summary per Site"
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "Save Bin Summary per Site",
-            "BinSummaryPerSite.TXT",
+            title,
+            default_name,
             "Text Files (*.txt);;All Files (*.*)",
         )
         if path:
-            Path(path).write_bytes(render_bin_per_site(self._wm, self._bin_type).encode("utf-8"))
+            Path(path).write_bytes(self._table_text().encode("utf-8"))
+
+    def reject(self) -> None:
+        self._cancel_event.set()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_event.set()
+        super().closeEvent(event)

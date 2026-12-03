@@ -1618,3 +1618,102 @@ def test_high_contrast_checkbox_styling_light_and_dark(monkeypatch) -> None:
     assert dd.checked_values() == [1]
     dd.close()
     app.processEvents()
+
+
+def test_per_site_heatmap_total_test_time_switch(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify PerSiteHeatmapDialog Total Test Time switch, delta/global modes, hover, and Light/Dark themes."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEventLoop, QPoint, QTimer, qInstallMessageHandler
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.core.model import BinType
+    from vkwmap.datalog.index import DatalogStore
+    from vkwmap.ui.report_charts import PerSiteHeatmapDialog
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    log_dir = tmp_path / "tt_logs"
+    log_dir.mkdir()
+    for site in (1, 2):
+        lines = []
+        for td in (1, 2):
+            val = 800.0 + site * 5.0 + td * 1.5
+            lines.append(f"T:{site:04d}:0020,0020:{td:03d}:STEP_1")
+            lines.append(f"F:----:----,----:{td:03d}:Total Test Time = {val:.3f} (S)")
+        (log_dir / f"{wm.lot}_Wafer01_20260101_S{site:04d}.txt").write_text(
+            "\n".join(lines) + "\n", encoding="ascii"
+        )
+    store = DatalogStore(search_dir=log_dir, lot=wm.lot)
+
+    msgs: list[str] = []
+    qInstallMessageHandler(lambda _t, _c, m: msgs.append(m))
+    try:
+        for theme in (LIGHT_THEME, DARK_THEME):
+            dlg = PerSiteHeatmapDialog(wm, BinType.DATA_BIN, dlog_store=store, theme=theme)
+            assert [dlg.filter_combo.itemText(i) for i in range(dlg.filter_combo.count())] == [
+                "All Bins",
+                "Fail Only",
+                "Total Test Time",
+            ]
+            dlg.show()
+            app.processEvents()
+
+            dlg.filter_combo.setCurrentIndex(2)
+            loop = QEventLoop()
+
+            def _poll() -> None:
+                if not dlg._time_loading and dlg._time_matrix is not None:
+                    loop.quit()
+
+            timer = QTimer()
+            timer.setInterval(20)
+            timer.timeout.connect(_poll)
+            timer.start()
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            timer.stop()
+            app.processEvents()
+
+            assert dlg._time_matrix is not None
+            assert dlg.canvas._mode == "time"
+            assert dlg.scale_combo.itemText(0) == "Per-Shot (Column)"
+            assert dlg.display_combo.itemText(0) == "Time (s)"
+            assert dlg.display_combo.itemText(1) == "Delta (+s)"
+            assert "Max Sum:" in dlg.summary_lbl.text()
+
+            # Test Global + Delta (+s)
+            dlg.scale_combo.setCurrentIndex(1)
+            dlg.display_combo.setCurrentIndex(1)
+            app.processEvents()
+            pix = dlg.canvas.render_to_pixmap()
+            assert not pix.isNull() and pix.width() >= 560
+
+            # Verify hit-test & hover readout in time mode
+            c = dlg.canvas
+            hit_pt = QPoint(
+                c.PAD + c.HEADER_W + c._cell_w() // 2,
+                c.PAD + c.HEADER_H + c.CELL_H // 2,
+            )
+            assert c.cell_at_pos(hit_pt) == (0, 0)
+            hovered: list[object] = []
+            c.cellHovered.connect(hovered.append)
+            c.cellHovered.emit(("time", 1, 1, 806.5, 806.5, 809.0, 811.5, 1614.5))
+            assert "Site 1  |  Shot 1" in dlg.hover_lbl.text()
+
+            # Switch back to All Bins -> restores Bin combo labels & mode
+            dlg.filter_combo.setCurrentIndex(0)
+            app.processEvents()
+            assert dlg.canvas._mode == "bin"
+            assert dlg.scale_combo.itemText(0) == "Per-Bin (Column)"
+            assert dlg.display_combo.itemText(0) == "Count"
+            assert "Total:" in dlg.summary_lbl.text()
+
+            dlg.close()
+            app.processEvents()
+    finally:
+        qInstallMessageHandler(None)
+
+    assert [m for m in msgs if "QFont::setPointSize" in m] == []

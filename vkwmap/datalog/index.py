@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from .keyword import KeywordQuery, extract_keyword_value
 from .locate import discover_all_site_datalogs, locate_site_datalog
+from ..reports.bin_per_site import PerSiteTestTimeMatrix, build_test_time_matrix
 from .parametric import (
     DieParamValue,
     ParamExtractionSpec,
@@ -206,6 +207,14 @@ def _parse_datalog_line_header(raw: bytes) -> tuple[int, int] | None:
 
 
 _EFA_HEADER_RE = re.compile(rb"#{4,}\s*[^#\r\n]*\.[^#\r\n]*#{4,}")
+_TOTAL_TEST_TIME_RE = re.compile(
+    rb"^[A-Z]:[^:]*:[^:]*:(\d+):Total Test Time\s*=\s*([+-]?\d+(?:\.\d+)?)\s*(?:\(([^)]*)\))?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_DUT_TEST_TIME_RE = re.compile(
+    rb"^E:[^:]*:[^:]*:(\d+):.*?Current DUT Test Time\s*=\s*([+-]?\d+(?:\.\d+)?)\s*(?:\(([^)]*)\))?",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def compile_wildcard_bytes(
@@ -476,6 +485,9 @@ class DatalogStore:
     lot: str
     _indices: dict[int, SiteDatalogIndex] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _test_time_cache: PerSiteTestTimeMatrix | None = field(
+        default=None, init=False, repr=False
+    )
 
     def index_site(self, site: int, *, exact: bool = False) -> SiteDatalogIndex:
         with self._lock:
@@ -1319,3 +1331,125 @@ class DatalogStore:
             elapsed_sec=time.perf_counter() - t0,
             cancelled=cancelled,
         )
+
+    def scan_total_test_time_wafer(
+        self,
+        sites: Sequence[int],
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> PerSiteTestTimeMatrix:
+        """Scan Site x Shot `Total Test Time` (with `Current DUT Test Time` fallback)."""
+        req_sites = sorted({int(s) for s in sites})
+        with self._lock:
+            cached = self._test_time_cache
+        if cached is not None and (not req_sites or set(req_sites).issubset(set(cached.sites))):
+            return cached
+
+        discovered = discover_all_site_datalogs(self.search_dir, self.lot)
+        if not req_sites:
+            req_sites = sorted(discovered.keys())
+        total_sites = len(req_sites)
+        if total_sites == 0:
+            return build_test_time_matrix([], {})
+
+        prog_lock = threading.Lock()
+        done_count = 0
+        cancelled = False
+
+        def _scan_one_site(site: int) -> tuple[int, dict[int, float], bool]:
+            nonlocal done_count, cancelled
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                return site, {}, False
+
+            try:
+                if site in discovered:
+                    with self._lock:
+                        idx = self._indices.get(site)
+                    if idx is None:
+                        idx = SiteDatalogIndex.build(discovered[site], exact=False)
+                        with self._lock:
+                            self._indices[site] = idx
+                else:
+                    idx = self.index_site(site, exact=False)
+            except (FileNotFoundError, OSError):
+                with prog_lock:
+                    done_count += 1
+                    if progress_cb is not None:
+                        progress_cb(done_count, total_sites)
+                return site, {}, False
+
+            primary_hits: dict[int, float] = {}
+            fallback_hits: dict[int, float] = {}
+            try:
+                with idx.path.open("rb") as fh:
+                    for td, spans in idx.td_spans.items():
+                        if cancel_check is not None and cancel_check():
+                            cancelled = True
+                            break
+                        found_td = False
+                        for s, e in spans:
+                            tail_start = max(s, e - 65_536)
+                            fh.seek(tail_start)
+                            data = fh.read(e - tail_start)
+                            for m in _TOTAL_TEST_TIME_RE.finditer(data):
+                                primary_hits[int(m.group(1))] = float(m.group(2))
+                                found_td = True
+                            if found_td:
+                                break
+                            # Full-span chunk scan only if shot didn't have Total Test Time in tail 64 KB
+                            if (e - s) > 65_536:
+                                for _off, line_b in _iter_chunked_matching_lines(
+                                    idx.path,
+                                    b"Total Test Time",
+                                    case_sensitive=False,
+                                    cancel_check=cancel_check,
+                                    spans=[(s, e)],
+                                ):
+                                    m = _TOTAL_TEST_TIME_RE.match(line_b.strip())
+                                    if m:
+                                        primary_hits[int(m.group(1))] = float(m.group(2))
+                                        found_td = True
+                                if found_td:
+                                    break
+                            for m in _DUT_TEST_TIME_RE.finditer(data):
+                                m_td = int(m.group(1))
+                                val = float(m.group(2))
+                                prev = fallback_hits.get(m_td)
+                                if prev is None or val > prev:
+                                    fallback_hits[m_td] = val
+            except OSError:
+                pass
+
+            used_primary = bool(primary_hits)
+            merged = dict(fallback_hits)
+            merged.update(primary_hits)
+
+            with prog_lock:
+                done_count += 1
+                if progress_cb is not None:
+                    progress_cb(done_count, total_sites)
+            return site, merged, used_primary
+
+        per_site_map: dict[int, dict[int, float]] = {}
+        any_primary = False
+        workers = min(4, max(1, total_sites))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for site, s_map, used_p in pool.map(_scan_one_site, req_sites):
+                if s_map:
+                    per_site_map[site] = s_map
+                if used_p:
+                    any_primary = True
+
+        source = "Total Test Time" if (any_primary or not per_site_map) else "Current DUT Test Time"
+        matrix = build_test_time_matrix(
+            req_sites,
+            per_site_map,
+            unit="s",
+            source=source,
+        )
+        if not cancelled and matrix.times:
+            with self._lock:
+                self._test_time_cache = matrix
+        return matrix
