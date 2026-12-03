@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -16,9 +17,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
+    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -29,6 +33,11 @@ from PySide6.QtWidgets import (
 
 from ..core.model import Die
 from ..datalog.index import DatalogExtractResult, locate_matching_line
+from ..datalog.parametric import (
+    DatalogViewMode,
+    extract_test_headers,
+    filter_datalog_lines,
+)
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .keyword_fa_dialogs import DieKeywordMatchesDialog, KeywordFAPromptDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon
@@ -44,6 +53,7 @@ class DatalogDialog(QDialog):
     """Single-die datalog viewer matching VK_WMap.exe layout (no Orig headers toggle)."""
 
     closed = Signal(object)
+    extractParamRequested = Signal(str, str)
 
     def __init__(
         self,
@@ -59,6 +69,9 @@ class DatalogDialog(QDialog):
         self._theme = theme
         self._match_dialogs: list[DieKeywordMatchesDialog] = []
         self._closed_emitted = False
+        self._view_mode: DatalogViewMode = "all"
+        self._test_headers = extract_test_headers(result.lines)
+        self._visible_orig_lines: list[int] = list(range(1, len(result.lines) + 1))
 
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowFlags(
@@ -69,17 +82,82 @@ class DatalogDialog(QDialog):
         )
         self.setWindowTitle(result.window_title())
         self.setWindowIcon(svg_qicon("export_html_log", theme=theme, size=20))
-        self.resize(900, 620)
+        self.resize(940, 650)
         self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
+        # Top quick navigation, noise filter, and click-to-extract bar
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
+
+        self.header_combo = QComboBox(self)
+        self.header_combo.setMinimumWidth(240)
+        self.header_combo.addItem(
+            f"Jump to Test Header ({len(self._test_headers)})...", None
+        )
+        for ln_no, hdr_name in self._test_headers:
+            self.header_combo.addItem(f"L{ln_no}: {hdr_name}", ln_no)
+        self.header_combo.currentIndexChanged.connect(self._on_header_combo_changed)
+        top_bar.addWidget(self.header_combo, 1)
+
+        self.btn_view_all = QPushButton("All", self)
+        self.btn_view_clean = QPushButton("Clean", self)
+        self.btn_view_fail = QPushButton("Fail & Headers", self)
+        self._view_group = QButtonGroup(self)
+        self._view_group.setExclusive(True)
+        for btn, mode_key, tip in (
+            (self.btn_view_all, "all", "Show all datalog lines"),
+            (
+                self.btn_view_clean,
+                "clean",
+                "Hide repetitive Pass/PowerDown/repair dump noise",
+            ),
+            (
+                self.btn_view_fail,
+                "fail_headers",
+                "Show only test headers, genuine fails, and E: summary",
+            ),
+        ):
+            btn.setCheckable(True)
+            btn.setProperty("segment", "true")
+            btn.setToolTip(tip)
+            btn.setFixedHeight(26)
+            self._view_group.addButton(btn)
+            top_bar.addWidget(btn)
+            btn.clicked.connect(
+                lambda _chk=False, m=mode_key: self._set_view_mode(m)  # type: ignore[arg-type]
+            )
+        self.btn_view_all.setChecked(True)
+
+        self.view_count_lbl = QLabel(
+            f"{len(self._result.lines):,} lines", self
+        )
+        self.view_count_lbl.setObjectName("inspectorMeta")
+        top_bar.addWidget(self.view_count_lbl)
+
+        self.btn_extract_param = QPushButton("Extract Param", self)
+        self.btn_extract_param.setProperty("accent", "true")
+        self.btn_extract_param.setIcon(
+            svg_qicon("keyword", color=theme.accent, theme=theme, size=15)
+        )
+        self.btn_extract_param.setIconSize(QSize(15, 15))
+        self.btn_extract_param.setFixedHeight(26)
+        self.btn_extract_param.setToolTip(
+            "Extract numeric parameter from the cursor line across the whole wafer"
+        )
+        self.btn_extract_param.clicked.connect(self._emit_extract_param_from_cursor)
+        top_bar.addWidget(self.btn_extract_param)
+        layout.addLayout(top_bar)
+
         self.editor = QPlainTextEdit(self)
         self.editor.setReadOnly(True)
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.editor.setFont(QFont("Consolas", 9))
+        self.editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.editor.customContextMenuRequested.connect(self._on_editor_context_menu)
         self.editor.setPlainText(result.text)
         self._plain_text_lower: str = self.editor.toPlainText().lower()
         self._active_search_needle: str = ""
@@ -303,12 +381,26 @@ class DatalogDialog(QDialog):
         self.editor.setTextCursor(cursor)
 
     def jump_to_line(self, line_no: int) -> None:
-        """Scroll to 1-based `line_no`, center viewport on it, and highlight it."""
+        """Scroll to 1-based original `line_no`, center viewport on it, and highlight it."""
         self._active_match_span = None
+        if self._view_mode != "all":
+            idx = bisect_left(self._visible_orig_lines, line_no)
+            if (
+                idx >= len(self._visible_orig_lines)
+                or self._visible_orig_lines[idx] != line_no
+            ):
+                self.btn_view_all.setChecked(True)
+                self._set_view_mode("all")
+                block_idx = line_no - 1
+            else:
+                block_idx = idx
+        else:
+            block_idx = line_no - 1
+
         doc = self.editor.document()
         total_blocks = max(1, doc.blockCount())
-        target = max(1, min(total_blocks, line_no))
-        block = doc.findBlockByNumber(target - 1)
+        target = max(0, min(total_blocks - 1, block_idx))
+        block = doc.findBlockByNumber(target)
         if not block.isValid():
             return
         cursor = QTextCursor(block)
@@ -320,6 +412,65 @@ class DatalogDialog(QDialog):
         sel.format.setBackground(QColor(self._theme.accent_dim))
         sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
         self.editor.setExtraSelections([sel])
+
+    def _on_header_combo_changed(self, idx: int) -> None:
+        raw_ln = self.header_combo.itemData(idx)
+        if isinstance(raw_ln, int) and raw_ln > 0:
+            self.jump_to_line(raw_ln)
+
+    def _set_view_mode(self, mode: DatalogViewMode) -> None:
+        if mode == self._view_mode:
+            return
+        self._view_mode = mode
+        vis_lines, orig_nums = filter_datalog_lines(
+            self._result.lines, self._result.line_kinds, mode
+        )
+        self._visible_orig_lines = orig_nums
+        self._active_search_needle = ""
+        self._active_match_span = None
+        self.editor.setExtraSelections([])
+        self.editor.setPlainText("\n".join(vis_lines))
+        self._plain_text_lower = self.editor.toPlainText().lower()
+        if mode == "all":
+            self.view_count_lbl.setText(f"{len(self._result.lines):,} lines")
+        else:
+            self.view_count_lbl.setText(
+                f"{len(vis_lines):,} / {len(self._result.lines):,} lines"
+            )
+
+    def _current_line_and_header(self) -> tuple[str, str]:
+        if not self._visible_orig_lines:
+            return "", ""
+        blk = max(0, min(len(self._visible_orig_lines) - 1, self.editor.textCursor().blockNumber()))
+        orig_ln = self._visible_orig_lines[blk]
+        line_text = self._result.lines[orig_ln - 1]
+        enclosing_hdr = ""
+        for hdr_ln, hdr_clean in self._test_headers:
+            if hdr_ln <= orig_ln:
+                enclosing_hdr = hdr_clean
+            else:
+                break
+        return line_text, enclosing_hdr
+
+    def _emit_extract_param_from_cursor(self) -> None:
+        line_text, enclosing_hdr = self._current_line_and_header()
+        if not line_text.strip():
+            return
+        self.extractParamRequested.emit(line_text, enclosing_hdr)
+
+    def _on_editor_context_menu(self, pos: QPoint) -> None:
+        cursor = self.editor.textCursor()
+        if not cursor.hasSelection():
+            self.editor.setTextCursor(self.editor.cursorForPosition(pos))
+        menu = self.editor.createStandardContextMenu()
+        act_extract = menu.addAction("Extract Parameter from This Line...")
+        act_extract.triggered.connect(self._emit_extract_param_from_cursor)
+        first_act = menu.actions()[0] if menu.actions() else None
+        if first_act is not None and first_act is not act_extract:
+            menu.removeAction(act_extract)
+            sep = menu.insertSeparator(first_act)
+            menu.insertAction(sep, act_extract)
+        menu.exec(self.editor.mapToGlobal(pos))
 
     def locate_match_line(
         self,

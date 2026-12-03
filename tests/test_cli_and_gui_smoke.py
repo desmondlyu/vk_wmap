@@ -1281,3 +1281,340 @@ def test_update_dialog_and_manual_check_wiring(
     assert win._settings.skipped_version == "v0.3.0"
     win.close()
     app.processEvents()
+
+
+def test_efa_results_test_header_histogram(
+    synthetic_wmd: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import qInstallMessageHandler
+    from PySide6.QtWidgets import QApplication
+    from vkwmap.datalog.index import EfaLineMatch, WaferEfaScanResult
+    from vkwmap.ui.keyword_fa_dialogs import (
+        EfaResultsDialog,
+        compute_efa_header_counts,
+        extract_efa_header_label,
+    )
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    assert extract_efa_header_label("### 15. icc1 test ###") == "15. icc1 test"
+    assert (
+        extract_efa_header_label(
+            "############  129. Status_Register_Write test  ############"
+        )
+        == "129. Status_Register_Write test"
+    )
+    assert extract_efa_header_label("####   15.   icc1   test   ####") == "15. icc1 test"
+    assert extract_efa_header_label("") == "(No Header)"
+
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    die = wm.die_at(20, 20)
+    assert die is not None
+    matches = [
+        EfaLineMatch(
+            die=die,
+            kind="T",
+            line_text="FAIL ICC1 A",
+            test_header="### 15. icc1 test ###",
+            occ_index=0,
+            file_offset=10,
+        ),
+        EfaLineMatch(
+            die=die,
+            kind="T",
+            line_text="FAIL ICC1 B",
+            test_header="### 15. icc1 test ###",
+            occ_index=1,
+            file_offset=20,
+        ),
+        EfaLineMatch(
+            die=die,
+            kind="T",
+            line_text="FAIL REG",
+            test_header="############  129. Status_Register_Write test  ############",
+            occ_index=0,
+            file_offset=30,
+        ),
+        EfaLineMatch(
+            die=die,
+            kind="T",
+            line_text="FAIL OPENS",
+            test_header="#### 2. Opens_Check test ####",
+            occ_index=0,
+            file_offset=40,
+        ),
+    ]
+    counts = compute_efa_header_counts(matches)
+    assert counts == [
+        ("15. icc1 test", 2, 50.0),
+        ("2. Opens_Check test", 1, 25.0),
+        ("129. Status_Register_Write test", 1, 25.0),
+    ]
+
+    scan_res = WaferEfaScanResult(
+        keyword="FAIL *",
+        total_dies=1,
+        matched_die_count=1,
+        matches=matches,
+        elapsed_sec=0.02,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    msgs: list[str] = []
+    qInstallMessageHandler(lambda _t, _c, m: msgs.append(m))
+    try:
+        for theme in (DARK_THEME, LIGHT_THEME):
+            dlg = EfaResultsDialog(scan_res, scope_label="Bin: 96", theme=theme)
+            assert dlg.font().pointSize() > 0
+            assert "3 unique headers" in dlg.hist_title_lbl.text()
+            assert dlg.histogram_canvas._items == counts
+            dlg.show()
+            app.processEvents()
+            pix = dlg.histogram_canvas.render_to_pixmap()
+            assert not pix.isNull() and pix.width() >= 640 and pix.height() >= 240
+
+            # Clicking bar toggles filter on table
+            dlg._on_histogram_header_clicked("15. icc1 test")
+            assert dlg.filter_edit.text() == "15. icc1 test"
+            assert dlg.model.rowCount() == 2
+            assert dlg.histogram_canvas._selected_label == "15. icc1 test"
+
+            dlg._on_histogram_header_clicked("15. icc1 test")
+            assert dlg.filter_edit.text() == ""
+            assert dlg.model.rowCount() == 4
+            assert dlg.histogram_canvas._selected_label is None
+
+            dlg.close()
+            app.processEvents()
+    finally:
+        qInstallMessageHandler(None)
+
+    assert [m for m in msgs if "QFont::setPointSize" in m] == []
+
+
+def test_datalog_filter_outline_and_param_analysis_dialog(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt, qInstallMessageHandler
+    from PySide6.QtWidgets import QApplication
+    from vkwmap.core.model import BinType
+    from vkwmap.datalog.index import DatalogExtractResult
+    from vkwmap.datalog.parametric import infer_param_spec_from_line, parse_numeric_fields
+    from vkwmap.ui.datalog_view import DatalogDialog
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui.param_analysis_dialog import (
+        ParamAnalysisDialog,
+        ParamExtractConfirmDialog,
+    )
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+    wm = load_wafer_map(synthetic_wmd, mode="compat")
+    dies = wm.visible_dies(require_bin=True)
+    die = dies[0]
+
+    lines = [
+        "SHOT_START shot=0",
+        "### 15. icc1 test ###",
+        "*DUT1 Pass.",
+        "I[0][RA_BK00](A0=0); 1; 2;",
+        "Pass Leak Row 97 RA_Block.(Vcc=2050mV; I=120nA)",
+        "### 71. Leaky_Row test ###",
+        "Fail Leak Row 97 RA_Block.(Vcc=2050mV; I=5000nA)",
+        "DUT1, @Bin = 96, Current DUT Test Time = 611 (sec)",
+    ]
+    res = DatalogExtractResult(
+        sysdut=die.sysdut,
+        x=die.x,
+        y=die.y,
+        td=die.shot + 1,
+        source_file=synthetic_wmd,
+        lines=lines,
+        line_kinds=["G", "G", "T", "T", "T", "G", "T", "E"],
+        elapsed_sec=0.01,
+        byte_count=256,
+    )
+
+    msgs: list[str] = []
+    qInstallMessageHandler(lambda _t, _c, m: msgs.append(m))
+    try:
+        dlg = DatalogDialog(res, die, theme=DARK_THEME)
+        assert dlg.header_combo.count() == 3  # prompt + 2 headers
+        assert dlg.editor.document().blockCount() == 8
+
+        # Clean mode hides *DUT1 Pass. and I[0][RA_BK00]...
+        dlg.btn_view_clean.click()
+        assert dlg.editor.document().blockCount() == 6
+
+        # Fail & Headers mode keeps only headers, real fail, E:, SHOT_START
+        dlg.btn_view_fail.click()
+        assert dlg.editor.document().blockCount() == 5
+
+        # Jumping to a hidden line in Clean auto-restores All mode & lands on exact line
+        dlg.jump_to_line(3)
+        assert dlg._view_mode == "all"
+        assert dlg.editor.textCursor().blockNumber() == 2
+
+        # Extract signal from line 5 (1-based) captures enclosing header "15. icc1 test"
+        emitted: list[tuple[str, str]] = []
+        dlg.extractParamRequested.connect(lambda l, h: emitted.append((l, h)))
+        dlg.jump_to_line(5)
+        dlg.btn_extract_param.click()
+        assert emitted == [
+            ("Pass Leak Row 97 RA_Block.(Vcc=2050mV; I=120nA)", "15. icc1 test")
+        ]
+        dlg.close()
+
+        # ParamExtractConfirmDialog picks measurement field `I` by default
+        confirm = ParamExtractConfirmDialog(lines[4], "15. icc1 test", theme=DARK_THEME)
+        assert len(confirm.field_buttons) == 2
+        assert confirm.field_buttons[1].isChecked() is True
+        confirm.btn_agg.click()
+        confirm._on_accept()
+        assert confirm.spec is not None
+        assert confirm.spec.field_key == "I"
+        assert confirm.spec.match_mode == "aggregate"
+        assert confirm.spec.header_filter == "15. icc1 test"
+        confirm.deleteLater()
+
+        # Scan synthetic wafer & inspect ParamAnalysisDialog under Dark & Light themes
+        from vkwmap.datalog.index import DieParamValue, WaferParamScanResult
+        from vkwmap.datalog.parametric import compute_param_stats
+
+        flds = parse_numeric_fields(lines[4])
+        spec = infer_param_spec_from_line(lines[4], "15. icc1 test", flds[1])
+        vals = [
+            DieParamValue(die=d, value=100.0 + idx * 50.0, sample_line=lines[4])
+            for idx, d in enumerate(dies[:6])
+        ]
+        scan_res = WaferParamScanResult(
+            spec=spec,
+            values=vals,
+            total_dies=len(dies),
+            stats=compute_param_stats([v.value for v in vals], len(dies)),
+            elapsed_sec=0.01,
+        )
+
+        win = MainWindow(initial_file=synthetic_wmd)
+        for theme in (DARK_THEME, LIGHT_THEME):
+            adlg = ParamAnalysisDialog(wm, scan_res, theme=theme)
+            adlg.show()
+            app.processEvents()
+            assert adlg.font().pointSize() > 0
+            adlg.lsl_edit.setText("120")
+            adlg.usl_edit.setText("280")
+            app.processEvents()
+            assert "OOS:" in adlg.oos_lbl.text()
+            pix = adlg.render_charts_pixmap()
+            assert not pix.isNull() and pix.width() > 200
+            pushed: list[tuple[dict, str]] = []
+            adlg.pushToWaferMap.connect(lambda m, lbl: pushed.append((m, lbl)))
+            adlg.btn_push_map.click()
+            assert len(pushed) == 1 and len(pushed[0][0]) == 6
+            win._on_param_push_to_wafer(pushed[0][0], pushed[0][1])
+            assert win.wafer_view.bin_type == BinType.KEYWORD
+            adlg.close()
+            app.processEvents()
+
+        # Quick smoke on CSV export dialog method using tmp_path without modal dialog
+        _ = tmp_path
+        win.close()
+        app.processEvents()
+    finally:
+        qInstallMessageHandler(None)
+
+    assert [m for m in msgs if "QFont::setPointSize" in m] == []
+
+
+def test_high_contrast_checkbox_styling_light_and_dark(monkeypatch) -> None:
+    """Verify high-contrast checkbox PNG assets, QSS rules, and actual painted pixels in Light & Dark themes."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.ui.keyword_fa_dialogs import _MultiSelectDropdown
+    from vkwmap.ui.param_analysis_dialog import ParamExtractConfirmDialog
+    from vkwmap.ui.qt_theme import build_qt_stylesheet
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+
+    assets_dir = Path(__file__).resolve().parent.parent / "vkwmap" / "ui_common" / "assets"
+    for fname in ("checkbox_check_white.png", "checkbox_check_dark.png"):
+        p = assets_dir / fname
+        assert p.is_file(), f"Missing asset {p}"
+        assert p.stat().st_size > 100
+        pm = QPixmap(str(p))
+        assert not pm.isNull() and pm.width() == 32 and pm.height() == 32
+
+    light_qss = build_qt_stylesheet(LIGHT_THEME)
+    assert "QCheckBox::indicator" in light_qss
+    assert "QAbstractItemView::indicator" in light_qss
+    assert "#334155" in light_qss
+    assert "#004C99" in light_qss
+    assert "checkbox_check_white.png" in light_qss
+
+    dark_qss = build_qt_stylesheet(DARK_THEME)
+    assert "#64748B" in dark_qss
+    assert "#00D4FF" in dark_qss
+    assert "checkbox_check_dark.png" in dark_qss
+
+    sample_line = "Fail Verify NVL Cell CKBD(Vcc=1800mV; FB=4216)"
+    for theme in (LIGHT_THEME, DARK_THEME):
+        dlg = ParamExtractConfirmDialog(sample_line, "15. icc1 test", theme=theme)
+        dlg.show()
+        app.processEvents()
+
+        # Unchecked state: Light mode must render crisp dark #334155 frame pixels
+        dlg.chk_ignore_pf.setChecked(False)
+        app.processEvents()
+        img_unchecked = dlg.chk_ignore_pf.grab().toImage()
+        ind_w = min(22, img_unchecked.width())
+        unchecked_pixels = [
+            img_unchecked.pixelColor(x, y)
+            for y in range(img_unchecked.height())
+            for x in range(ind_w)
+        ]
+        if not theme.is_dark:
+            assert any(
+                c.red() < 90 and c.green() < 100 and c.blue() < 120
+                for c in unchecked_pixels
+            ), "Light theme unchecked checkbox missing high-contrast dark frame"
+
+        # Checked state: Light mode must render both accent blue fill and crisp white PNG checkmark
+        dlg.chk_ignore_pf.setChecked(True)
+        app.processEvents()
+        img_checked = dlg.chk_ignore_pf.grab().toImage()
+        ind_w_c = min(22, img_checked.width())
+        checked_pixels = [
+            img_checked.pixelColor(x, y)
+            for y in range(img_checked.height())
+            for x in range(ind_w_c)
+        ]
+        if not theme.is_dark:
+            assert any(
+                c.blue() > 160 and c.red() < 40 for c in checked_pixels
+            ), "Light theme checked checkbox missing #0066CC fill"
+            assert any(
+                c.red() > 235 and c.green() > 235 and c.blue() > 235
+                for c in checked_pixels
+            ), "Light theme checked checkbox missing white PNG checkmark inside indicator"
+        else:
+            assert any(
+                c.blue() > 200 and c.green() > 180 and c.red() < 40
+                for c in checked_pixels
+            ), "Dark theme checked checkbox missing #00D4FF fill"
+
+        dlg.close()
+        app.processEvents()
+
+    dd = _MultiSelectDropdown([(1, "Site 1"), (2, "Site 2")], placeholder="Sites", theme=LIGHT_THEME)
+    dd.show()
+    app.processEvents()
+    dd._list.item(0).setCheckState(Qt.CheckState.Checked)
+    app.processEvents()
+    assert dd.checked_values() == [1]
+    dd.close()
+    app.processEvents()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vkwmap"
-version = "0.1.1"
+version = "1.0.0"
 description = "Python rebuild of VK_WMap for T5830 wafer map parsing, reporting, datalog indexing, and PySide6 GUI"
 requires-python = ">=3.11"
 dependencies = [

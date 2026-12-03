@@ -3,9 +3,13 @@
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent
-AVATAR = ROOT / "vkwmap" / "ui_common" / "assets" / "about_avatar.png"
+ASSETS_DIR = ROOT / "vkwmap" / "ui_common" / "assets"
 
-datas = [(str(AVATAR), "vkwmap/ui_common/assets")] if AVATAR.is_file() else []
+datas = (
+    [(str(p), "vkwmap/ui_common/assets") for p in sorted(ASSETS_DIR.glob("*.png"))]
+    if ASSETS_DIR.is_dir()
+    else []
+)
 
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],

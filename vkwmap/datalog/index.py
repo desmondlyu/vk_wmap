@@ -13,6 +13,16 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from .keyword import KeywordQuery, extract_keyword_value
 from .locate import discover_all_site_datalogs, locate_site_datalog
+from .parametric import (
+    DieParamValue,
+    ParamExtractionSpec,
+    WaferParamScanResult,
+    compile_line_signature_regex,
+    compute_param_stats,
+    extract_clean_header,
+    extract_fast_anchor_bytes,
+    extract_value_from_line,
+)
 
 if TYPE_CHECKING:
     from ..core.model import Die
@@ -1104,5 +1114,208 @@ class DatalogStore:
             matched_die_count=len(matched_coords),
             elapsed_sec=time.perf_counter() - t0,
             truncated=truncated,
+            cancelled=cancelled,
+        )
+
+    def scan_param_wafer(
+        self,
+        dies: Sequence[Die],
+        spec: ParamExtractionSpec,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int, int], None] | None = None,
+    ) -> WaferParamScanResult:
+        """Scan site datalogs to extract one numeric value per die per `spec`."""
+        t0 = time.perf_counter()
+        filtered: list[Die] = []
+        for d in dies:
+            if d.site <= 0:
+                continue
+            if spec.die_scope == "pass_only" and d.testresult != 1:
+                continue
+            if spec.die_scope == "fail_only" and d.testresult == 1:
+                continue
+            if spec.sites is not None and d.site not in spec.sites:
+                continue
+            if spec.bins is not None and (d.bin is None or d.bin not in spec.bins):
+                continue
+            filtered.append(d)
+
+        total_dies = len(filtered)
+        if total_dies == 0:
+            return WaferParamScanResult(
+                spec=spec,
+                values=[],
+                total_dies=0,
+                stats=None,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+
+        sig_re = compile_line_signature_regex(spec.line_signature)
+        anchor = extract_fast_anchor_bytes(spec)
+        hdr_filter = spec.header_filter.strip().lower()
+
+        by_site: dict[int, list[Die]] = {}
+        for d in filtered:
+            by_site.setdefault(d.site, []).append(d)
+
+        total_sites = len(by_site)
+        lock = threading.Lock()
+        sites_done = 0
+        dies_matched_total = 0
+        cancelled = False
+
+        if progress_cb is not None:
+            progress_cb(0, total_sites, 0)
+
+        def _scan_site(site: int, site_dies: list[Die]) -> dict[tuple[int, int, int, int], list[tuple[float, str]]]:
+            nonlocal sites_done, dies_matched_total, cancelled
+            per_die_raw: dict[tuple[int, int, int, int], list[tuple[float, str]]] = {}
+            if cancel_check is not None and cancel_check():
+                with lock:
+                    sites_done += 1
+                    cancelled = True
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, dies_matched_total)
+                return per_die_raw
+
+            try:
+                site_path = locate_site_datalog(self.search_dir, self.lot, site)
+            except FileNotFoundError:
+                with lock:
+                    sites_done += 1
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, dies_matched_total)
+                return per_die_raw
+
+            die_map: dict[tuple[int, int, int, int], Die] = {}
+            td_set: set[int] = set()
+            for d in site_dies:
+                td = d.shot + 1
+                die_map[(d.sysdut, d.x, d.y, td)] = d
+                td_set.add(td)
+
+            spans: list[tuple[int, int]] | None = None
+            size = site_path.stat().st_size
+            if size > 0:
+                idx = self.index_site(site)
+                if idx.td_spans and len(td_set) < len(idx.td_spans) and all(t in idx.td_spans for t in td_set):
+                    spans = [sp for t in td_set for sp in idx.td_spans[t]]
+
+            last_shot_hdr: dict[int, str] = {}
+            last_die_hdr: dict[tuple[int, int, int, int], str] = {}
+            if size > 0:
+                for _off, raw in _iter_chunked_dual_find_lines(
+                    site_path,
+                    b"####",
+                    anchor,
+                    case_sensitive_b=False,
+                    cancel_check=cancel_check,
+                    spans=spans,
+                ):
+                    hdr = _parse_datalog_line_header(raw)
+                    if hdr is None:
+                        continue
+                    kind_b, td = hdr
+                    if td not in td_set:
+                        continue
+                    body_bytes = raw[21:]
+
+                    if hdr_filter and _EFA_HEADER_RE.search(body_bytes):
+                        clean_hdr = extract_clean_header(body_bytes.decode("latin-1")).lower()
+                        if kind_b in (71, 66, 70) and raw[2:16] == b"----:----,----":
+                            last_shot_hdr[td] = clean_hdr
+                            stale = [k for k in last_die_hdr if k[3] == td]
+                            for k in stale:
+                                del last_die_hdr[k]
+                        elif kind_b in (84, 69):
+                            try:
+                                hkey = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            except ValueError:
+                                hkey = None
+                            if hkey is not None and hkey in die_map:
+                                last_die_hdr[hkey] = clean_hdr
+                        continue
+
+                    if kind_b not in (84, 69):
+                        continue
+                    try:
+                        key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                    except ValueError:
+                        continue
+                    if key not in die_map:
+                        continue
+                    if spec.aggregation == "first" and key in per_die_raw:
+                        continue
+
+                    if hdr_filter:
+                        cur_hdr = last_die_hdr.get(key) or last_shot_hdr.get(td, "")
+                        if cur_hdr != hdr_filter:
+                            continue
+
+                    if sig_re.search(body_bytes) is None:
+                        continue
+                    line_txt = body_bytes.decode("latin-1")
+                    val = extract_value_from_line(line_txt, spec)
+                    if val is None:
+                        continue
+                    per_die_raw.setdefault(key, []).append((val, line_txt))
+
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+
+            with lock:
+                sites_done += 1
+                dies_matched_total += len(per_die_raw)
+                if progress_cb is not None:
+                    progress_cb(sites_done, total_sites, dies_matched_total)
+            return per_die_raw
+
+        collected: dict[tuple[int, int, int, int], list[tuple[float, str]]] = {}
+        workers = min(2, max(1, total_sites))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for site_res in pool.map(
+                lambda pair: _scan_site(pair[0], pair[1]),
+                sorted(by_site.items()),
+            ):
+                collected.update(site_res)
+
+        out_vals: list[DieParamValue] = []
+        for d in filtered:
+            key = (d.sysdut, d.x, d.y, d.shot + 1)
+            hits = collected.get(key)
+            if not hits:
+                continue
+            nums = [v for v, _ln in hits]
+            if spec.aggregation == "first":
+                agg_val = nums[0]
+                sample = hits[0][1]
+            elif spec.aggregation == "min":
+                idx_m = min(range(len(nums)), key=nums.__getitem__)
+                agg_val = nums[idx_m]
+                sample = hits[idx_m][1]
+            elif spec.aggregation == "avg":
+                agg_val = sum(nums) / len(nums)
+                sample = hits[0][1]
+            else:
+                idx_m = max(range(len(nums)), key=nums.__getitem__)
+                agg_val = nums[idx_m]
+                sample = hits[idx_m][1]
+            out_vals.append(
+                DieParamValue(
+                    die=d,
+                    value=agg_val,
+                    raw_count=len(nums),
+                    sample_line=sample,
+                )
+            )
+
+        stats = compute_param_stats([v.value for v in out_vals], total_dies)
+        return WaferParamScanResult(
+            spec=spec,
+            values=out_vals,
+            total_dies=total_dies,
+            stats=stats,
+            elapsed_sec=time.perf_counter() - t0,
             cancelled=cancelled,
         )

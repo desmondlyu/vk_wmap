@@ -38,6 +38,7 @@ from ..datalog.index import (
     WaferKeywordScanResult,
     compile_wildcard_bytes,
 )
+from ..datalog.parametric import WaferParamScanResult, parse_numeric_fields
 from ..parsers.registry import load_wafer_map
 from ..reports.csv_export import write_csv_map
 from ..reports.naming import default_csv_name
@@ -57,6 +58,7 @@ from .keyword_fa_dialogs import (
     _MultiSelectDropdown,
     filter_dies_by_site_and_bin,
 )
+from .param_analysis_dialog import ParamAnalysisDialog, ParamExtractConfirmDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
 from .report_charts import BinHistogramDialog, PerSiteHeatmapDialog
 from .update_dialog import UpdateDialog
@@ -872,6 +874,7 @@ class MainWindow(QMainWindow):
 
         dlg = DatalogDialog(res, die, theme=self._theme, parent=None)
         dlg.closed.connect(lambda _w, k=key: self._datalog_dialogs.pop(k, None))
+        dlg.extractParamRequested.connect(self._on_extract_param_requested)
         self._datalog_dialogs[key] = dlg
         dlg.show()
         dlg.raise_()
@@ -1514,6 +1517,95 @@ class MainWindow(QMainWindow):
         self._inspected_coord = (d.x, d.y)
         self._update_inspector(d.x, d.y, d)
         self.open_datalog_for_die(d, match=match_obj)
+
+    def _on_extract_param_requested(self, line_text: str, header_label: str) -> None:
+        wm = self._wm
+        store = self._dlog_store
+        if wm is None or store is None:
+            return
+        if self._busy:
+            QMessageBox.information(
+                self, "Extract Parameter", "Another background task is already running."
+            )
+            return
+        if not parse_numeric_fields(line_text):
+            QMessageBox.information(
+                self,
+                "Extract Parameter",
+                "Selected line does not contain numeric Key=Value fields.",
+            )
+            return
+
+        confirm = ParamExtractConfirmDialog(
+            line_text, header_label, theme=self._theme, parent=self
+        )
+        try:
+            if not confirm.exec() or confirm.spec is None:
+                return
+            spec = confirm.spec
+        finally:
+            confirm.deleteLater()
+
+        dies = wm.visible_dies(require_bin=True)
+
+        def _done(result_obj: object, was_cancelled: bool) -> None:
+            if not isinstance(result_obj, WaferParamScanResult):
+                self._set_busy(False, "Parametric scan failed.", 0)
+                return
+            if result_obj.cancelled or was_cancelled:
+                self._set_busy(False, "Parametric scan cancelled.", 0)
+                return
+            self._set_busy(
+                False,
+                f"Param '{spec.field_key}': {len(result_obj.values):,} dies ({result_obj.elapsed_sec:.2f}s)",
+                100,
+            )
+            if not result_obj.values:
+                QMessageBox.information(
+                    self,
+                    "Parametric Analysis",
+                    f"No dies matched '{spec.field_key}' under the selected rule.",
+                )
+                return
+            adlg = ParamAnalysisDialog(wm, result_obj, theme=self._theme, parent=None)
+            adlg.pushToWaferMap.connect(self._on_param_push_to_wafer)
+            adlg.dieActivated.connect(
+                lambda d: self.open_datalog_for_die(d) if isinstance(d, Die) else None
+            )
+            adlg.finished.connect(
+                lambda _r, ref=adlg: self._fa_dialogs.remove(ref)
+                if ref in self._fa_dialogs
+                else None
+            )
+            self._fa_dialogs.append(adlg)
+            adlg.show()
+            adlg.raise_()
+
+        self._run_site_progress_task(
+            name="vkwmap-param-scan",
+            prog_title="Parametric Scan — Extracting Wafer Values",
+            keyword=spec.field_key,
+            scope_label=spec.header_filter or "All Headers",
+            status_prefix="Param",
+            scan_fn=lambda emit_cb: store.scan_param_wafer(
+                dies,
+                spec,
+                cancel_check=self._is_cancelled,
+                progress_cb=emit_cb,
+            ),
+            on_done=_done,
+            error_title="Parametric Scan Error",
+        )
+
+    def _on_param_push_to_wafer(self, values_obj: object, label: str) -> None:
+        if self._wm is None or not isinstance(values_obj, dict):
+            return
+        self._wm.keyword_values.clear()
+        self._wm.keyword_values.update(values_obj)
+        self.wafer_view.set_bin_type(BinType.KEYWORD)
+        self.statusBar().showMessage(
+            f"Pushed '{label}' ({len(values_obj):,} dies) to Wafer Map."
+        )
 
     def action_color_repaint(self) -> None:
         default_bin: int | None = None

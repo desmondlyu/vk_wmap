@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 import csv
+import re
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QShowEvent
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,8 +39,11 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSplitter,
     QTableView,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -37,6 +54,7 @@ from ..core.model import Die
 from ..datalog.index import EfaLineMatch, KeywordLineMatch, WaferEfaScanResult, WaferKeywordScanResult
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
+from .report_charts import _fmt_tick, _nice_ceil
 
 
 def filter_dies_by_site_and_bin(
@@ -1076,6 +1094,263 @@ class _EfaMatchesModel(QAbstractTableModel):
         return None
 
 
+_EFA_HASH_INNER_RE = re.compile(r"#+\s*([^#\r\n]+?)\s*#+")
+_WS_RUN_RE = re.compile(r"\s+")
+_LEADING_NUM_RE = re.compile(r"^(\d+)\s*\.")
+
+
+def extract_efa_header_label(raw_header: str) -> str:
+    """Extract clean `*. *` text from a `### ... ###` EFA test header (without `#`)."""
+    m = _EFA_HASH_INNER_RE.search(raw_header)
+    inner = m.group(1) if m else raw_header.strip(" #\t\r\n")
+    cleaned = _WS_RUN_RE.sub(" ", inner).strip(" #\t\r\n")
+    return cleaned if cleaned else "(No Header)"
+
+
+def compute_efa_header_counts(
+    matches: Sequence[EfaLineMatch],
+) -> list[tuple[str, int, float]]:
+    """Count clean test headers across `matches`, sorted by frequency descending."""
+    total = len(matches)
+    if total == 0:
+        return []
+    counts = Counter(extract_efa_header_label(m.test_header) for m in matches)
+
+    def _sort_key(item: tuple[str, int]) -> tuple[int, int, str]:
+        label, cnt = item
+        num_m = _LEADING_NUM_RE.match(label)
+        num = int(num_m.group(1)) if num_m else 10**9
+        return (-cnt, num, label)
+
+    ordered = sorted(counts.items(), key=_sort_key)
+    return [(label, cnt, cnt * 100.0 / total) for label, cnt in ordered]
+
+
+class _EfaHeaderHistogramCanvas(QWidget):
+    """QPainter histogram counting EFA Test Headers with vertical X-axis labels."""
+
+    barHovered = Signal(object)
+    headerClicked = Signal(str)
+
+    MARGIN_LEFT = 60
+    MARGIN_TOP = 26
+    MARGIN_RIGHT = 20
+
+    def __init__(
+        self,
+        *,
+        theme: ThemeTokens = DARK_THEME,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self._items: list[tuple[str, int, float]] = []
+        self._total_hits = 0
+        self._margin_bottom = 120
+        self._hovered_idx: int | None = None
+        self._selected_label: str | None = None
+        self.setMouseTracking(True)
+
+    def set_data(self, items: list[tuple[str, int, float]], total_hits: int) -> None:
+        self._items = items
+        self._total_hits = total_hits
+        self._hovered_idx = None
+        fm = QFontMetrics(QFont("Consolas", 8))
+        max_lbl_w = max((fm.horizontalAdvance(lbl) for lbl, _c, _p in items), default=80)
+        self._margin_bottom = max(110, min(220, max_lbl_w + 18))
+        min_w = max(640, self.MARGIN_LEFT + self.MARGIN_RIGHT + len(items) * 44)
+        min_h = max(240, self.MARGIN_TOP + 110 + self._margin_bottom)
+        self.setMinimumSize(min_w, min_h)
+        self.updateGeometry()
+        self.update()
+
+    def set_selected_header(self, label: str | None) -> None:
+        if self._selected_label != label:
+            self._selected_label = label
+            self.update()
+
+    def _bar_rects(self) -> list[tuple[QRectF, str, int, float]]:
+        n = len(self._items)
+        if n == 0:
+            return []
+        plot_w = max(1.0, float(self.width() - self.MARGIN_LEFT - self.MARGIN_RIGHT))
+        plot_h = max(1.0, float(self.height() - self.MARGIN_TOP - self._margin_bottom))
+        baseline_y = float(self.MARGIN_TOP) + plot_h
+        max_cnt = max(cnt for _lbl, cnt, _pct in self._items)
+        y_ceil = max(1, _nice_ceil(max_cnt))
+
+        step = plot_w / n
+        bar_w = max(12.0, min(52.0, step * 0.60))
+        out: list[tuple[QRectF, str, int, float]] = []
+        for idx, (label, cnt, pct) in enumerate(self._items):
+            frac = cnt / y_ceil if cnt > 0 else 0.0
+            h = max(2.0 if cnt > 0 else 0.0, plot_h * min(1.0, frac))
+            cx = self.MARGIN_LEFT + step * (idx + 0.5)
+            rect = QRectF(cx - bar_w * 0.5, baseline_y - h, bar_w, h)
+            out.append((rect, label, cnt, pct))
+        return out
+
+    def bar_at_pos(self, pos: QPoint) -> tuple[int, tuple[str, int, float]] | None:
+        baseline_y = self.height() - self._margin_bottom
+        for idx, (rect, label, cnt, pct) in enumerate(self._bar_rects()):
+            hit = QRectF(
+                rect.left() - 6.0,
+                self.MARGIN_TOP,
+                rect.width() + 12.0,
+                baseline_y - self.MARGIN_TOP + self._margin_bottom - 6.0,
+            )
+            if hit.contains(pos.x(), pos.y()):
+                return idx, (label, cnt, pct)
+        return None
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.fillRect(event.rect(), QColor(self._theme.bg_surface))
+
+        if not self._items:
+            p.setPen(QColor(self._theme.text_muted))
+            p.setFont(QFont("Segoe UI", 10))
+            p.drawText(
+                self.rect(), Qt.AlignmentFlag.AlignCenter, "No test headers found."
+            )
+            p.end()
+            return
+
+        plot_w = max(1, self.width() - self.MARGIN_LEFT - self.MARGIN_RIGHT)
+        plot_h = max(1, self.height() - self.MARGIN_TOP - self._margin_bottom)
+        baseline_y = self.MARGIN_TOP + plot_h
+        max_cnt = max(cnt for _lbl, cnt, _pct in self._items)
+        y_ceil = max(1, _nice_ceil(max_cnt))
+
+        # Horizontal gridlines & Y ticks
+        p.setFont(QFont("Consolas", 9))
+        grid_pen = QPen(QColor(self._theme.border))
+        grid_pen.setStyle(Qt.PenStyle.DashLine)
+        label_color = QColor(self._theme.text_secondary)
+        for step_idx in range(5):
+            val = round(y_ceil * step_idx / 4)
+            y = baseline_y - plot_h * (step_idx / 4)
+            p.setPen(grid_pen)
+            p.drawLine(self.MARGIN_LEFT, round(y), self.MARGIN_LEFT + plot_w, round(y))
+            p.setPen(label_color)
+            p.drawText(
+                QRectF(4.0, y - 10.0, self.MARGIN_LEFT - 10.0, 20.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                _fmt_tick(val),
+            )
+
+        # Axes
+        p.setPen(QPen(QColor(self._theme.border), 1.5))
+        p.drawLine(self.MARGIN_LEFT, self.MARGIN_TOP, self.MARGIN_LEFT, baseline_y)
+        p.drawLine(self.MARGIN_LEFT, baseline_y, self.MARGIN_LEFT + plot_w, baseline_y)
+
+        # Bars + counts + vertical X-axis labels
+        val_font = QFont("Consolas", 8, QFont.Weight.DemiBold)
+        x_font = QFont("Consolas", 8)
+        x_fm = QFontMetrics(x_font)
+        max_text_px = max(40.0, float(self._margin_bottom - 12))
+        base_fill = QColor(self._theme.warn_color)
+        sel_fill = QColor(self._theme.accent)
+
+        for idx, (rect, label, cnt, _pct) in enumerate(self._bar_rects()):
+            hovered = idx == self._hovered_idx
+            selected = label == self._selected_label
+            fill = sel_fill if selected else base_fill
+            if hovered:
+                fill = fill.lighter(115) if self._theme.is_dark else fill.darker(108)
+
+            radius = min(4.0, rect.width() * 0.25, rect.height() * 0.5)
+            path = QPainterPath()
+            if radius > 0.5 and rect.height() >= radius * 2:
+                path.moveTo(rect.left(), rect.bottom())
+                path.lineTo(rect.left(), rect.top() + radius)
+                path.quadTo(rect.left(), rect.top(), rect.left() + radius, rect.top())
+                path.lineTo(rect.right() - radius, rect.top())
+                path.quadTo(rect.right(), rect.top(), rect.right(), rect.top() + radius)
+                path.lineTo(rect.right(), rect.bottom())
+                path.closeSubpath()
+                p.fillPath(path, fill)
+                if hovered or selected:
+                    p.setPen(QPen(QColor(self._theme.accent), 2.0))
+                    p.drawPath(path)
+            else:
+                p.fillRect(rect, fill)
+                if hovered or selected:
+                    p.setPen(QPen(QColor(self._theme.accent), 2.0))
+                    p.drawRect(rect)
+
+            p.setFont(val_font)
+            p.setPen(QColor(self._theme.text_primary))
+            p.drawText(
+                QRectF(rect.center().x() - 28.0, max(2.0, rect.top() - 18.0), 56.0, 16.0),
+                Qt.AlignmentFlag.AlignCenter,
+                f"{cnt:,}",
+            )
+
+            # Vertical X-axis label rotated +90 deg downward from baseline
+            elided = x_fm.elidedText(label, Qt.TextElideMode.ElideRight, int(max_text_px))
+            p.save()
+            p.translate(rect.center().x(), baseline_y + 6.0)
+            p.rotate(90.0)
+            p.setFont(x_font)
+            p.setPen(
+                QColor(
+                    self._theme.accent
+                    if (hovered or selected)
+                    else self._theme.text_primary
+                )
+            )
+            p.drawText(
+                QRectF(0.0, -10.0, max_text_px, 20.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided,
+            )
+            p.restore()
+        p.end()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        hit = self.bar_at_pos(event.position().toPoint())
+        new_idx = hit[0] if hit is not None else None
+        if new_idx != self._hovered_idx:
+            self._hovered_idx = new_idx
+            self.update()
+        if hit is not None:
+            _idx, payload = hit
+            label, cnt, pct = payload
+            self.barHovered.emit(payload)
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                f"{label}\nCount: {cnt:,} ({pct:.1f}%)",
+                self,
+            )
+        else:
+            self.barHovered.emit(None)
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self.bar_at_pos(event.position().toPoint())
+            if hit is not None:
+                _idx, (label, _cnt, _pct) = hit
+                self.headerClicked.emit(label)
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hovered_idx is not None:
+            self._hovered_idx = None
+            self.update()
+        self.barHovered.emit(None)
+        super().leaveEvent(event)
+
+    def render_to_pixmap(self) -> QPixmap:
+        pix = QPixmap(self.size())
+        pix.fill(QColor(self._theme.bg_surface))
+        self.render(pix)
+        return pix
+
+
 class EfaResultsDialog(QDialog):
     """EFA by Cat/Site result window pairing each keyword hit with its upward #### header."""
 
@@ -1093,6 +1368,8 @@ class EfaResultsDialog(QDialog):
         self._result = result
         self._scope_label = scope_label
         self._theme = theme
+        self._header_counts = compute_efa_header_counts(result.matches)
+        self._header_label_set = {lbl for lbl, _c, _p in self._header_counts}
 
         self.setWindowFlags(
             Qt.WindowType.Window
@@ -1106,7 +1383,7 @@ class EfaResultsDialog(QDialog):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowIcon(svg_qicon("search_fa", theme=theme, size=20))
-        self.resize(1140, 600)
+        self.resize(1180, 760)
         self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
@@ -1128,8 +1405,50 @@ class EfaResultsDialog(QDialog):
         hdr.addWidget(self.filter_edit)
         layout.addLayout(hdr)
 
+        self.splitter = QSplitter(Qt.Orientation.Vertical, self)
+
+        # Top pane: Test Header Histogram (vertical X-axis labels without '#')
+        self.histogram_frame = QFrame(self.splitter)
+        self.histogram_frame.setObjectName("Card")
+        hist_lay = QVBoxLayout(self.histogram_frame)
+        hist_lay.setContentsMargins(10, 8, 10, 8)
+        hist_lay.setSpacing(6)
+
+        hist_hdr = QHBoxLayout()
+        self.hist_title_lbl = QLabel(
+            f"Test Header Histogram ({len(self._header_counts):,} unique headers)",
+            self.histogram_frame,
+        )
+        self.hist_title_lbl.setStyleSheet(
+            f"font-size: 9.5pt; font-weight: 700; color: {theme.text_primary}; border: none;"
+        )
+        self._default_hist_hint = "Hover bar for detail; click bar to filter table"
+        self.hist_hover_lbl = QLabel(self._default_hist_hint, self.histogram_frame)
+        self.hist_hover_lbl.setObjectName("inspectorMeta")
+        self.hist_hover_lbl.setStyleSheet(
+            f"font-size: 8.5pt; color: {theme.text_secondary}; border: none;"
+        )
+        self.btn_save_chart = QPushButton("Save Chart .PNG", self.histogram_frame)
+        self.btn_save_chart.setIcon(svg_qicon("save", theme=theme, size=15))
+        self.btn_save_chart.setIconSize(QSize(15, 15))
+        hist_hdr.addWidget(self.hist_title_lbl)
+        hist_hdr.addSpacing(10)
+        hist_hdr.addWidget(self.hist_hover_lbl, 1)
+        hist_hdr.addWidget(self.btn_save_chart)
+        hist_lay.addLayout(hist_hdr)
+
+        self.histogram_canvas = _EfaHeaderHistogramCanvas(
+            theme=theme, parent=self.histogram_frame
+        )
+        self.histogram_canvas.set_data(self._header_counts, len(result.matches))
+        self.histogram_scroll = QScrollArea(self.histogram_frame)
+        self.histogram_scroll.setWidgetResizable(True)
+        self.histogram_scroll.setWidget(self.histogram_canvas)
+        hist_lay.addWidget(self.histogram_scroll, 1)
+
+        # Bottom pane: Detailed EFA table
         self.model = _EfaMatchesModel(result.matches, theme)
-        self.table = QTableView(self)
+        self.table = QTableView(self.splitter)
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1143,7 +1462,8 @@ class EfaResultsDialog(QDialog):
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         hh.resizeSection(4, 330)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.table, 1)
+        self.splitter.setSizes([330, 340])
+        layout.addWidget(self.splitter, 1)
 
         btn_row = QHBoxLayout()
         btn_copy = QPushButton("Copy All", self)
@@ -1166,6 +1486,9 @@ class EfaResultsDialog(QDialog):
         layout.addLayout(btn_row)
 
         self.filter_edit.textChanged.connect(self._on_filter_changed)
+        self.histogram_canvas.barHovered.connect(self._on_histogram_hovered)
+        self.histogram_canvas.headerClicked.connect(self._on_histogram_header_clicked)
+        self.btn_save_chart.clicked.connect(self._save_chart_png)
         self.table.clicked.connect(self._on_row_clicked)
         self.table.activated.connect(self._on_row_clicked)
         btn_copy.clicked.connect(self._copy_all)
@@ -1173,8 +1496,37 @@ class EfaResultsDialog(QDialog):
         btn_save.clicked.connect(self._save_txt)
         btn_close.clicked.connect(self.close)
 
+    def _on_histogram_hovered(self, payload: object) -> None:
+        if payload is None:
+            self.hist_hover_lbl.setText(self._default_hist_hint)
+            return
+        label, cnt, pct = payload  # type: ignore[misc]
+        self.hist_hover_lbl.setText(f"{label}  —  {cnt:,} hits ({pct:.1f}%)")
+
+    def _on_histogram_header_clicked(self, label: str) -> None:
+        if self.filter_edit.text().strip() == label:
+            self.filter_edit.clear()
+        else:
+            self.filter_edit.setText(label)
+
+    def _save_chart_png(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Test Header Histogram PNG",
+            "EFA_TestHeader_Histogram.png",
+            "PNG Images (*.png);;All Files (*.*)",
+        )
+        if not path:
+            return
+        pix = self.histogram_canvas.render_to_pixmap()
+        pix.save(path, "PNG")
+
     def _on_filter_changed(self, text: str) -> None:
         self.model.set_filter(text)
+        needle = text.strip()
+        self.histogram_canvas.set_selected_header(
+            needle if needle in self._header_label_set else None
+        )
         self.summary_lbl.setText(
             f"Keyword: '{self._result.keyword}'  |  Showing {self.model.rowCount():,} / "
             f"{len(self._result.matches):,} hits — click row to open die datalog"
