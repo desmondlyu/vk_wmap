@@ -31,8 +31,10 @@ from PySide6.QtWidgets import (
 from ..core.binspec import parse_bin_spec
 from ..core.model import BinType, Die, RangeMode, WaferMap
 from ..datalog.index import (
+    ContextMatchMode,
     DatalogStore,
     EfaLineMatch,
+    KeywordContextFilter,
     KeywordLineMatch,
     WaferEfaScanResult,
     WaferKeywordScanResult,
@@ -109,9 +111,14 @@ class MainWindow(QMainWindow):
         self._inspected_coord: tuple[int, int] | None = None
         self._datalog_dialogs: dict[tuple[int, int, int, int], DatalogDialog] = {}
         self._fa_dialogs: list[QDialog] = []
+        self._fa_prompt_dlg: KeywordFAPromptDialog | None = None
         self._last_fa_keyword: str = ""
         self._last_fa_site_spec: str = ""
         self._last_fa_bin_spec: str = ""
+        self._last_fa_prev_header: str = ""
+        self._last_fa_current_header: str = ""
+        self._last_fa_next_header: str = ""
+        self._last_fa_context_mode: ContextMatchMode = "between"
         self._efa_syncing = False
         self._efa_pair_counts: Counter[tuple[int, int | None]] = Counter()
         self._efa_visible_dies: list[Die] = []
@@ -727,6 +734,7 @@ class MainWindow(QMainWindow):
 
         self._wm = wm
         self._dlog_store = DatalogStore(search_dir=p.parent, lot=wm.lot)
+        self._close_fa_prompt()
         self._settings.wafer_path = str(p.parent)
         self._settings.save()
         self._inspected_coord = None
@@ -875,6 +883,7 @@ class MainWindow(QMainWindow):
         dlg = DatalogDialog(res, die, theme=self._theme, parent=None)
         dlg.closed.connect(lambda _w, k=key: self._datalog_dialogs.pop(k, None))
         dlg.extractParamRequested.connect(self._on_extract_param_requested)
+        dlg.keywordFaWithContextRequested.connect(self._on_keyword_fa_with_context_requested)
         self._datalog_dialogs[key] = dlg
         dlg.show()
         dlg.raise_()
@@ -1320,7 +1329,43 @@ class MainWindow(QMainWindow):
         self._active_worker = worker
         worker.start()
 
-    def action_keyword_fa(self) -> None:
+    def _on_keyword_fa_with_context_requested(
+        self, keyword: str, prev_hdr: str, cur_hdr: str, next_hdr: str
+    ) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+        self.action_keyword_fa(
+            preset_keyword=keyword,
+            preset_prev_header=prev_hdr,
+            preset_current_header=cur_hdr,
+            preset_next_header=next_hdr,
+            preset_context_mode="between",
+        )
+
+    def _close_fa_prompt(self) -> None:
+        dlg = self._fa_prompt_dlg
+        if dlg is not None:
+            self._fa_prompt_dlg = None
+            dlg.close()
+            dlg.deleteLater()
+
+    def _on_fa_prompt_finished(self, prompt: KeywordFAPromptDialog) -> None:
+        if self._fa_prompt_dlg is prompt:
+            self._fa_prompt_dlg = None
+        prompt.deleteLater()
+
+    def action_keyword_fa(
+        self,
+        _checked: bool = False,
+        *,
+        preset_keyword: str | None = None,
+        preset_prev_header: str | None = None,
+        preset_current_header: str | None = None,
+        preset_next_header: str | None = None,
+        preset_context_mode: ContextMatchMode | None = None,
+    ) -> None:
         wm = self._require_map()
         if wm is None or self._dlog_store is None:
             return
@@ -1328,34 +1373,109 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Keyword FA", "Another background task is already running.")
             return
 
+        existing = self._fa_prompt_dlg
+        if existing is not None:
+            if any(
+                v is not None
+                for v in (
+                    preset_keyword,
+                    preset_prev_header,
+                    preset_current_header,
+                    preset_next_header,
+                    preset_context_mode,
+                )
+            ):
+                existing.apply_presets(
+                    keyword=preset_keyword,
+                    prev_header=preset_prev_header,
+                    current_header=preset_current_header,
+                    next_header=preset_next_header,
+                    context_mode=preset_context_mode,
+                )
+            if existing.isMinimized():
+                existing.setWindowState(
+                    existing.windowState() & ~Qt.WindowState.WindowMinimized
+                )
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+
         all_dies = wm.visible_dies(require_bin=True)
+        init_kw = (
+            preset_keyword
+            if preset_keyword is not None
+            else (self._last_fa_keyword or self._settings.keyword)
+        )
+        init_prev = (
+            preset_prev_header
+            if preset_prev_header is not None
+            else self._last_fa_prev_header
+        )
+        init_cur = (
+            preset_current_header
+            if preset_current_header is not None
+            else self._last_fa_current_header
+        )
+        init_next = (
+            preset_next_header
+            if preset_next_header is not None
+            else self._last_fa_next_header
+        )
+        init_mode: ContextMatchMode = (
+            preset_context_mode
+            if preset_context_mode is not None
+            else self._last_fa_context_mode
+        )
         prompt = KeywordFAPromptDialog(
             title="Keyword FA — Search Wafer",
-            initial_keyword=self._last_fa_keyword or self._settings.keyword,
+            initial_keyword=init_kw,
             show_scope_filters=True,
             available_dies=all_dies,
             initial_site_spec=self._last_fa_site_spec,
             initial_bin_spec=self._last_fa_bin_spec,
+            show_context_filters=True,
+            initial_prev_header=init_prev,
+            initial_current_header=init_cur,
+            initial_next_header=init_next,
+            initial_context_mode=init_mode,
             theme=self._theme,
-            parent=self,
+            parent=None,
         )
-        try:
-            if not prompt.exec() or not prompt.keyword:
-                return
+        self._fa_prompt_dlg = prompt
+        prompt.accepted.connect(lambda p=prompt: self._run_keyword_fa_from_prompt(p))
+        prompt.finished.connect(lambda _r, p=prompt: self._on_fa_prompt_finished(p))
+        prompt.show()
+        prompt.raise_()
+        prompt.activateWindow()
 
-            keyword = prompt.keyword
-            self._last_fa_keyword = keyword
-            self._last_fa_site_spec = prompt.site_spec
-            self._last_fa_bin_spec = prompt.bin_spec
-            scope_label = prompt.scope_label
-            store = self._dlog_store
-            dies = filter_dies_by_site_and_bin(
-                all_dies,
-                sites=prompt.selected_sites,
-                bins=prompt.selected_bins,
-            )
-        finally:
-            prompt.deleteLater()
+    def _run_keyword_fa_from_prompt(self, prompt: KeywordFAPromptDialog) -> None:
+        wm = self._wm
+        store = self._dlog_store
+        if wm is None or store is None or not prompt.keyword:
+            return
+        if self._busy:
+            QMessageBox.information(self, "Keyword FA", "Another background task is already running.")
+            return
+
+        all_dies = wm.visible_dies(require_bin=True)
+        keyword = prompt.keyword
+        ctx_filter = getattr(prompt, "context_filter", KeywordContextFilter())
+        ctx_label = getattr(prompt, "context_label", "")
+        self._last_fa_keyword = keyword
+        self._last_fa_site_spec = prompt.site_spec
+        self._last_fa_bin_spec = prompt.bin_spec
+        self._last_fa_prev_header = getattr(prompt, "prev_header", "")
+        self._last_fa_current_header = getattr(prompt, "current_header", "")
+        self._last_fa_next_header = getattr(prompt, "next_header", "")
+        self._last_fa_context_mode = getattr(prompt, "context_mode", "between")
+        scope_label = prompt.scope_label
+        prog_scope = " | ".join(p for p in (scope_label, ctx_label) if p)
+        dies = filter_dies_by_site_and_bin(
+            all_dies,
+            sites=prompt.selected_sites,
+            bins=prompt.selected_bins,
+        )
 
         def _done(result_obj: object, was_cancelled: bool) -> None:
             if not isinstance(result_obj, WaferKeywordScanResult):
@@ -1370,14 +1490,19 @@ class MainWindow(QMainWindow):
                 100,
             )
             if not result_obj.matches:
+                ctx_msg = f" [{prog_scope}]" if prog_scope else ""
                 QMessageBox.information(
                     self,
                     "Keyword FA",
-                    f"No matching lines found for '{keyword}' across {result_obj.total_dies:,} dies.",
+                    f"No matching lines found for '{keyword}'{ctx_msg} across {result_obj.total_dies:,} dies.",
                 )
                 return
             res_dlg = WaferKeywordFAResultsDialog(
-                result_obj, scope_label=scope_label, theme=self._theme, parent=None
+                result_obj,
+                scope_label=scope_label,
+                context_label=ctx_label,
+                theme=self._theme,
+                parent=None,
             )
             res_dlg.matchActivated.connect(self._on_fa_match_clicked)
             res_dlg.finished.connect(
@@ -1393,13 +1518,14 @@ class MainWindow(QMainWindow):
             name="vkwmap-keyword-fa",
             prog_title="Keyword FA — Scanning Wafer",
             keyword=keyword,
-            scope_label=scope_label,
+            scope_label=prog_scope,
             status_prefix="Keyword FA",
             scan_fn=lambda emit_cb: store.scan_keyword_lines_wafer(
                 dies,
                 keyword,
                 case_sensitive=False,
                 include_shot_headers=False,
+                context_filter=ctx_filter,
                 cancel_check=self._is_cancelled,
                 progress_cb=emit_cb,
             ),
@@ -1733,6 +1859,7 @@ class MainWindow(QMainWindow):
             pd.mark_finished()
             pd.close()
             pd.deleteLater()
+        self._close_fa_prompt()
         for dlg in list(self._datalog_dialogs.values()):
             dlg.close()
             dlg.deleteLater()

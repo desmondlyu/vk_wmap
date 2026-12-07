@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, Sequence
 
 from .keyword import KeywordQuery, extract_keyword_value
 from .locate import discover_all_site_datalogs, locate_site_datalog
@@ -207,6 +207,9 @@ def _parse_datalog_line_header(raw: bytes) -> tuple[int, int] | None:
 
 
 _EFA_HEADER_RE = re.compile(rb"#{4,}\s*[^#\r\n]*\.[^#\r\n]*#{4,}")
+_TEST_HEADER_BYTES_RE = re.compile(rb"#{4,}\s*[^#\r\n]*[A-Za-z0-9][^#\r\n]*#{4,}")
+_TEST_HEADER_STR_RE = re.compile(r"#{4,}\s*[^#\r\n]*[A-Za-z0-9][^#\r\n]*#{4,}")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
 _TOTAL_TEST_TIME_RE = re.compile(
     rb"^[A-Z]:[^:]*:[^:]*:(\d+):Total Test Time\s*=\s*([+-]?\d+(?:\.\d+)?)\s*(?:\(([^)]*)\))?",
     re.IGNORECASE | re.MULTILINE,
@@ -250,6 +253,187 @@ def _extract_wildcard_anchor(pattern: str) -> bytes:
     return longest.encode("latin-1")
 
 
+ContextMatchMode = Literal["between", "adjacent"]
+
+
+def _clean_header_display(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    if "#" in stripped:
+        cleaned = extract_clean_header(stripped)
+        return "" if cleaned == "(No Header)" else cleaned
+    return _WS_COLLAPSE_RE.sub(" ", stripped)
+
+
+def normalize_header_needle(raw: str) -> str:
+    """Normalize a raw or partial `####` test header for case-insensitive matching."""
+    return _clean_header_display(raw).lower()
+
+
+@dataclass(slots=True, frozen=True)
+class KeywordContextFilter:
+    """Optional test-header context constraints around a Keyword FA line match."""
+
+    prev_header: str = ""
+    current_header: str = ""
+    next_header: str = ""
+    mode: ContextMatchMode = "between"
+
+    def normalized(self) -> tuple[str, str, str]:
+        return (
+            normalize_header_needle(self.prev_header),
+            normalize_header_needle(self.current_header),
+            normalize_header_needle(self.next_header),
+        )
+
+    @property
+    def is_active(self) -> bool:
+        return any(self.normalized())
+
+    def summary_label(self) -> str:
+        p = _clean_header_display(self.prev_header)
+        c = _clean_header_display(self.current_header)
+        n = _clean_header_display(self.next_header)
+        parts: list[str] = []
+        if p:
+            parts.append(f"↑{p}")
+        if c:
+            parts.append(f"●{c}")
+        if n:
+            parts.append(f"↓{n}")
+        if not parts:
+            return ""
+        return f"Ctx({self.mode}): " + " | ".join(parts)
+
+
+def matches_header_context(
+    headers: Sequence[str],
+    sec_idx: int,
+    ctx: KeywordContextFilter | None,
+) -> bool:
+    """Check whether section `sec_idx` in `headers` satisfies `ctx`."""
+    if ctx is None:
+        return True
+    prev_q, cur_q, next_q = ctx.normalized()
+    if not (prev_q or cur_q or next_q):
+        return True
+
+    n = len(headers)
+    cur_h = headers[sec_idx].lower() if 0 <= sec_idx < n else ""
+    if cur_q and cur_q not in cur_h:
+        return False
+
+    if ctx.mode == "adjacent":
+        prev_h = headers[sec_idx - 1].lower() if sec_idx >= 1 else ""
+        next_h = headers[sec_idx + 1].lower() if 0 <= sec_idx + 1 < n else ""
+        if prev_q and prev_q not in prev_h:
+            return False
+        if next_q and next_q not in next_h:
+            return False
+        return True
+
+    # "between" mode: target must sit inside a valid [prev ... next] bracket.
+    if prev_q and next_q:
+        found_prev = False
+        for j in range(sec_idx - 1, -1, -1):
+            hj = headers[j].lower()
+            if prev_q in hj:
+                found_prev = True
+                break
+            if next_q in hj:
+                return False
+        if not found_prev:
+            return False
+        for k in range(max(0, sec_idx + 1), n):
+            hk = headers[k].lower()
+            if next_q in hk:
+                return True
+            if prev_q in hk:
+                return False
+        return False
+    if prev_q:
+        return any(prev_q in headers[j].lower() for j in range(max(0, sec_idx)))
+    if next_q:
+        return any(next_q in headers[k].lower() for k in range(max(0, sec_idx + 1), n))
+    return True
+
+
+@dataclass(slots=True, frozen=True)
+class DieKeywordLineMatch:
+    """Single-die keyword line match enriched with surrounding test headers."""
+
+    line_no: int
+    line_text: str
+    prev_header: str = ""
+    test_header: str = ""
+    next_header: str = ""
+
+
+def _build_line_header_timeline(lines: Sequence[str]) -> tuple[list[str], list[int]]:
+    """Collect deduplicated `####` headers in order and map each line to its section index."""
+    headers: list[str] = []
+    line_sec_indices: list[int] = []
+    for ln in lines:
+        if _TEST_HEADER_STR_RE.search(ln):
+            clean = extract_clean_header(ln)
+            if clean != "(No Header)" and (not headers or headers[-1] != clean):
+                headers.append(clean)
+        line_sec_indices.append(len(headers) - 1)
+    return headers, line_sec_indices
+
+
+def get_line_header_context(lines: Sequence[str], line_no_1based: int) -> tuple[str, str, str]:
+    """Return `(prev_header, current_header, next_header)` for 1-based `line_no_1based`."""
+    if not lines:
+        return "", "", ""
+    headers, sec_indices = _build_line_header_timeline(lines)
+    idx = max(0, min(len(lines) - 1, line_no_1based - 1))
+    sec_idx = sec_indices[idx]
+    cur_hdr = headers[sec_idx] if 0 <= sec_idx < len(headers) else ""
+    prev_hdr = headers[sec_idx - 1] if sec_idx >= 1 else ""
+    next_hdr = headers[sec_idx + 1] if 0 <= sec_idx + 1 < len(headers) else ""
+    return prev_hdr, cur_hdr, next_hdr
+
+
+def search_die_lines_with_context(
+    lines: Sequence[str],
+    keyword: str,
+    *,
+    case_sensitive: bool = False,
+    context_filter: KeywordContextFilter | None = None,
+) -> list[DieKeywordLineMatch]:
+    """Search single-die `lines` for `keyword` with optional header context filtering."""
+    kw = keyword.strip()
+    if not kw:
+        return []
+    headers, sec_indices = _build_line_header_timeline(lines)
+    needle = kw if case_sensitive else kw.lower()
+    out: list[DieKeywordLineMatch] = []
+    n_headers = len(headers)
+    for line_no, ln in enumerate(lines, 1):
+        hay = ln if case_sensitive else ln.lower()
+        if needle not in hay:
+            continue
+        sec_idx = sec_indices[line_no - 1]
+        if context_filter is not None and context_filter.is_active:
+            if not matches_header_context(headers, sec_idx, context_filter):
+                continue
+        cur_hdr = headers[sec_idx] if 0 <= sec_idx < n_headers else ""
+        prev_hdr = headers[sec_idx - 1] if sec_idx >= 1 else ""
+        next_hdr = headers[sec_idx + 1] if 0 <= sec_idx + 1 < n_headers else ""
+        out.append(
+            DieKeywordLineMatch(
+                line_no=line_no,
+                line_text=ln,
+                prev_header=prev_hdr,
+                test_header=cur_hdr,
+                next_header=next_hdr,
+            )
+        )
+    return out
+
+
 @dataclass(slots=True, frozen=True)
 class KeywordLineMatch:
     """Single keyword-matching datalog line bound to a die."""
@@ -259,6 +443,9 @@ class KeywordLineMatch:
     line_text: str
     occ_index: int = 0
     file_offset: int = 0
+    prev_header: str = ""
+    test_header: str = ""
+    next_header: str = ""
 
 
 @dataclass(slots=True)
@@ -719,6 +906,7 @@ class DatalogStore:
         *,
         case_sensitive: bool = False,
         include_shot_headers: bool = False,
+        context_filter: KeywordContextFilter | None = None,
         max_matches: int = 200_000,
         cancel_check: Callable[[], bool] | None = None,
         progress_cb: Callable[[int, int, int], None] | None = None,
@@ -755,7 +943,10 @@ class DatalogStore:
                 matched_die_count=0,
                 elapsed_sec=time.perf_counter() - t0,
             )
-        kw_re = None if case_sensitive else re.compile(re.escape(kw_bytes), re.IGNORECASE)
+        kw_lower = kw_bytes.lower()
+        ctx = context_filter or KeywordContextFilter()
+        ctx_active = ctx.is_active
+        prev_q, cur_q, next_q = ctx.normalized()
 
         by_site: dict[int, list[Die]] = {}
         for d in target_dies:
@@ -800,32 +991,76 @@ class DatalogStore:
                 td_dies.setdefault(td, []).append(d)
             for td_list in td_dies.values():
                 td_list.sort(key=lambda item: (item.y, item.x))
+            td_set = set(td_dies.keys())
 
-            occ_counts: dict[tuple[int, int, str, str], int] = {}
+            spans: list[tuple[int, int]] | None = None
             size = site_path.stat().st_size
             if size > 0:
-                for line_start, raw in _iter_chunked_matching_lines(
+                idx = self.index_site(site)
+                if (
+                    idx.td_spans
+                    and len(td_set) < len(idx.td_spans)
+                    and all(t in idx.td_spans for t in td_set)
+                ):
+                    spans = [sp for t in td_set for sp in idx.td_spans[t]]
+
+            shot_headers: dict[int, list[str]] = {}
+            die_headers: dict[tuple[int, int, int, int], list[str]] = {}
+            occ_counts: dict[tuple[int, int, str, str], int] = {}
+            candidates: list[tuple[Die, tuple[int, int, int, int], str, str, int, int, int]] = []
+            candidate_cap = max(max_matches * 5, 500_000) if next_q else max_matches
+
+            if size > 0:
+                for line_start, raw in _iter_chunked_dual_find_lines(
                     site_path,
+                    b"####",
                     kw_bytes,
-                    kw_re,
+                    case_sensitive_b=case_sensitive,
                     cancel_check=lambda: (
                         truncated or (cancel_check is not None and cancel_check())
                     ),
+                    spans=spans,
                 ):
                     hdr = _parse_datalog_line_header(raw)
                     if hdr is None:
                         continue
                     kind_b, td = hdr
-                    body_bytes = raw[21:]
-                    if kw_re is None:
-                        if kw_bytes not in body_bytes:
-                            continue
-                    elif kw_re.search(body_bytes) is None:
-                        continue
                     if td not in td_dies:
+                        continue
+                    body_bytes = raw[21:]
+
+                    if _TEST_HEADER_BYTES_RE.search(body_bytes):
+                        hdr_clean = extract_clean_header(body_bytes.decode("latin-1"))
+                        if hdr_clean != "(No Header)":
+                            if kind_b in (71, 66, 70) and raw[2:16] == b"----:----,----":
+                                sh = shot_headers.setdefault(td, [])
+                                if not sh or sh[-1] != hdr_clean:
+                                    sh.append(hdr_clean)
+                                for dk, dh in die_headers.items():
+                                    if dk[3] == td and (not dh or dh[-1] != hdr_clean):
+                                        dh.append(hdr_clean)
+                            elif kind_b in (84, 69):
+                                try:
+                                    hkey = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                                except ValueError:
+                                    hkey = None
+                                if hkey is not None and hkey in die_map:
+                                    dh = die_headers.setdefault(
+                                        hkey, list(shot_headers.get(td, ()))
+                                    )
+                                    if not dh or dh[-1] != hdr_clean:
+                                        dh.append(hdr_clean)
+
+                    kw_hit = (
+                        (kw_bytes in body_bytes)
+                        if case_sensitive
+                        else (kw_lower in body_bytes.lower())
+                    )
+                    if not kw_hit:
                         continue
 
                     kind_ch = chr(kind_b)
+                    hit_pairs: list[tuple[Die, tuple[int, int, int, int]]] = []
                     if kind_b in (84, 69):
                         try:
                             key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
@@ -834,40 +1069,86 @@ class DatalogStore:
                         die = die_map.get(key)
                         if die is None:
                             continue
-                        body_text = body_bytes.decode("latin-1")
+                        hit_pairs.append((die, key))
+                    elif include_shot_headers and raw[2:16] == b"----:----,----":
+                        for die in td_dies[td]:
+                            hit_pairs.append((die, (die.sysdut, die.x, die.y, td)))
+                    else:
+                        continue
+
+                    body_text = body_bytes.decode("latin-1")
+                    for die, dkey in hit_pairs:
+                        # Always increment occ_index before context pruning so jump-to-line lands accurately.
                         occ_key = (die.x, die.y, kind_ch, body_text)
                         occ = occ_counts.get(occ_key, 0)
                         occ_counts[occ_key] = occ + 1
-                        site_matches.append(
-                            KeywordLineMatch(
-                                die=die,
-                                kind=kind_ch,
-                                line_text=body_text,
-                                occ_index=occ,
-                                file_offset=line_start,
-                            )
-                        )
-                    elif include_shot_headers and raw[2:16] == b"----:----,----":
-                        body_text = body_bytes.decode("latin-1")
-                        for die in td_dies[td]:
-                            occ_key = (die.x, die.y, kind_ch, body_text)
-                            occ = occ_counts.get(occ_key, 0)
-                            occ_counts[occ_key] = occ + 1
-                            site_matches.append(
-                                KeywordLineMatch(
-                                    die=die,
-                                    kind=kind_ch,
-                                    line_text=body_text,
-                                    occ_index=occ,
-                                    file_offset=line_start,
-                                )
-                            )
 
-                    if len(site_matches) > max_matches:
-                        truncated = True
+                        timeline = (
+                            die_headers[dkey]
+                            if dkey in die_headers
+                            else shot_headers.get(td, ())
+                        )
+                        sec_idx = len(timeline) - 1
+
+                        if ctx_active:
+                            if cur_q and (sec_idx < 0 or cur_q not in timeline[sec_idx].lower()):
+                                continue
+                            if ctx.mode == "adjacent":
+                                if prev_q and (
+                                    sec_idx < 1 or prev_q not in timeline[sec_idx - 1].lower()
+                                ):
+                                    continue
+                            elif prev_q:
+                                found_prev = False
+                                for j in range(sec_idx - 1, -1, -1):
+                                    hj = timeline[j].lower()
+                                    if prev_q in hj:
+                                        found_prev = True
+                                        break
+                                    if next_q and next_q in hj:
+                                        break
+                                if not found_prev:
+                                    continue
+
+                        candidates.append(
+                            (die, dkey, kind_ch, body_text, occ, line_start, sec_idx)
+                        )
+                        if len(candidates) > candidate_cap:
+                            truncated = True
+                            break
+
+                    if truncated:
                         break
                 if cancel_check is not None and cancel_check():
                     cancelled = True
+
+            for die, dkey, kind_ch, body_text, occ, line_start, sec_idx in candidates:
+                td = dkey[3]
+                timeline = (
+                    die_headers[dkey]
+                    if dkey in die_headers
+                    else shot_headers.get(td, ())
+                )
+                if ctx_active and not matches_header_context(timeline, sec_idx, ctx):
+                    continue
+                cur_hdr = timeline[sec_idx] if 0 <= sec_idx < len(timeline) else ""
+                prev_hdr = timeline[sec_idx - 1] if sec_idx >= 1 else ""
+                next_hdr = timeline[sec_idx + 1] if 0 <= sec_idx + 1 < len(timeline) else ""
+                site_matches.append(
+                    KeywordLineMatch(
+                        die=die,
+                        kind=kind_ch,
+                        line_text=body_text,
+                        occ_index=occ,
+                        file_offset=line_start,
+                        prev_header=prev_hdr,
+                        test_header=cur_hdr,
+                        next_header=next_hdr,
+                    )
+                )
+                if len(site_matches) > max_matches:
+                    truncated = True
+                    break
 
             with lock:
                 sites_done += 1

@@ -3,5 +3,5 @@
 from __future__ import annotations
 
 __all__ = ["GITHUB_REPO", "__version__"]
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 GITHUB_REPO = "desmondlyu/vk_wmap"

@@ -455,22 +455,23 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
     assert len(dlg.editor.extraSelections()) == 1
     matches_dlg.close()
 
-    # Empty search box opens KeywordFAPromptDialog and populates search_edit
-    from vkwmap.ui.keyword_fa_dialogs import KeywordFAPromptDialog
-
+    # Empty search box opens non-modal KeywordFAPromptDialog and populates search_edit on submit
     dlg.search_edit.clear()
-    monkeypatch.setattr(
-        KeywordFAPromptDialog,
-        "exec",
-        lambda self: (setattr(self, "keyword", "line 10"), 1)[1],
-    )
-    prompted_matches = dlg.open_keyword_matches()
-    assert prompted_matches is not None
+    dlg.open_keyword_matches()
+    app.processEvents()
+    assert dlg._kw_prompt_dlg is not None
+    assert dlg._kw_prompt_dlg.parent() is None
+    assert dlg._kw_prompt_dlg.windowModality() == Qt.WindowModality.NonModal
+    assert QApplication.activeModalWidget() is None
+    dlg._kw_prompt_dlg.kw_edit.setText("line 10")
+    dlg._kw_prompt_dlg._on_submit()
+    app.processEvents()
     assert dlg.search_edit.text() == "line 10"
-    assert prompted_matches.model.rowCount() >= 1
-    prompted_matches.close()
+    assert len(dlg._match_dialogs) >= 1
+    assert dlg._match_dialogs[-1].parent() is None
+    assert dlg._match_dialogs[-1].model.rowCount() >= 1
     dlg.close()
-    monkeypatch.undo()
+    app.processEvents()
 
     # Multi-window DatalogDialog with minimize support + restore existing (preserving maximized)
     die2 = win._wm.die_at(21, 20)
@@ -508,6 +509,7 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
 
     from vkwmap.ui.keyword_fa_dialogs import (
         CenteredProgressDialog,
+        KeywordFAPromptDialog,
         WaferKeywordFAResultsDialog,
         filter_dies_by_site_and_bin,
     )
@@ -563,8 +565,17 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
         fa_res, scope_label=prompt_dlg.scope_label, theme=win._theme, parent=None
     )
     assert [
-        fa_dlg.model.headerData(c, Qt.Orientation.Horizontal) for c in range(5)
-    ] == ["X, Y", "Bin", "Site", "Shot", "Matched Line"]
+        fa_dlg.model.headerData(c, Qt.Orientation.Horizontal) for c in range(8)
+    ] == [
+        "X, Y",
+        "Bin",
+        "Site",
+        "Shot",
+        "Prev Header",
+        "Current Header",
+        "Next Header",
+        "Matched Line",
+    ]
     win._fa_dialogs.append(fa_dlg)
     fa_dlg.show()
     app.processEvents()
@@ -630,7 +641,7 @@ def test_keyword_fa_and_keyword_scan_no_modal_freeze_and_cancel(
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     import threading
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QEventLoop, QTimer, Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from vkwmap.ui.keyword_fa_dialogs import (
@@ -649,9 +660,22 @@ def test_keyword_fa_and_keyword_scan_no_modal_freeze_and_cancel(
     win.show()
     app.processEvents()
 
-    # 1. Keyword FA complete flow inside real Qt event loop (must dismiss & delete progress modal)
-    monkeypatch.setattr(KeywordFAPromptDialog, "exec", lambda self: (setattr(self, "keyword", "Vread"), 1)[1])
+    # 1. Keyword FA non-modal prompt lets user open another die's datalog first, then runs cleanly inside Qt loop
     win.action_keyword_fa()
+    app.processEvents()
+    assert win._fa_prompt_dlg is not None
+    assert win._fa_prompt_dlg.parent() is None
+    assert win._fa_prompt_dlg.windowModality() == Qt.WindowModality.NonModal
+    assert QApplication.activeModalWidget() is None
+    other_die = win._wm.visible_dies(require_bin=True)[0]
+    other_dlog = win.open_datalog_for_die(other_die)
+    assert other_dlog is not None
+    other_dlog.close()
+    app.processEvents()
+
+    win._fa_prompt_dlg.kw_edit.setText("Vread")
+    win._fa_prompt_dlg._on_submit()
+    app.processEvents()
     assert win._progress_dlg is not None
     prog_destroyed: list[bool] = []
     win._progress_dlg.destroyed.connect(lambda: prog_destroyed.append(True))
@@ -911,7 +935,7 @@ def test_efa_by_cat_site_card_and_results_dialog(
 ) -> None:
     """Verify right-side EFA by Cat/Site card, wildcard 'FAIL *' + upward #### header, and line jump."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QEventLoop, QTimer, Qt
+    from PySide6.QtCore import QEventLoop, QTimer, Qt, Qt
     from PySide6.QtWidgets import QApplication
 
     from vkwmap.datalog.index import DatalogStore
@@ -1717,3 +1741,182 @@ def test_per_site_heatmap_total_test_time_switch(
         qInstallMessageHandler(None)
 
     assert [m for m in msgs if "QFont::setPointSize" in m] == []
+
+
+def test_keyword_fa_context_dialogs_and_datalog_shortcut_dual_theme(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from vkwmap.core.model import Die
+    from vkwmap.datalog.index import DatalogStore, KeywordContextFilter
+    from vkwmap.ui.datalog_view import DatalogDialog
+    from vkwmap.ui.keyword_fa_dialogs import (
+        DieKeywordMatchesDialog,
+        KeywordFAPromptDialog,
+        WaferKeywordFAResultsDialog,
+    )
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+
+    # Build a synthetic multi-header datalog for context UI testing
+    log_dir = tmp_path / "ctx_lot"
+    log_dir.mkdir()
+    (log_dir / "CTX_S0001.txt").write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:############   15. Pre_PGM test  ############",
+                "G:----:----,----:001:############   70. NX3B03 test  ############",
+                "T:0001:0010,0020:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "G:----:----,----:001:############   22. Sector_Erase test  ############",
+                "G:----:----,----:001:############   94. PI3B42 test  ############",
+                "G:----:----,----:001:############  107. QP3B32 test  ############",
+                "G:----:----,----:001:############   70. NX3B03 test  ############",
+                "T:0001:0010,0020:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "G:----:----,----:001:############   44. Pulse_Red_Auto_Pre_PGM test  ############",
+                "E:0001:0010,0020:001:DUT1, @Bin = 96",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    die = Die(x=10, y=20, bin=96, testresult=2, site=1, sitedut=1, sysdut=1, shot=0, order=0)
+    store = DatalogStore(search_dir=log_dir, lot="CTX")
+    scan_all = store.scan_keyword_lines_wafer([die], "NX3B03 Read")
+    assert len(scan_all.matches) == 2
+
+    # 1. Verify prompt, wafer result dialog, and single-die dialog in both Dark and Light themes
+    for idx, theme in enumerate((DARK_THEME, LIGHT_THEME)):
+        prompt = KeywordFAPromptDialog(
+            show_scope_filters=True,
+            available_dies=[die],
+            show_context_filters=True,
+            theme=theme,
+        )
+        assert prompt.prev_hdr_edit is not None
+        assert prompt.cur_hdr_edit is not None
+        assert prompt.next_hdr_edit is not None
+        assert prompt.rb_ctx_between is not None and prompt.rb_ctx_between.isChecked()
+        assert prompt.rb_ctx_adjacent is not None
+
+        prompt.kw_edit.setText("NX3B03 Read")
+        prompt.prev_hdr_edit.setText("94. PI3B42")
+        prompt.cur_hdr_edit.setText("70. NX3B03")
+        prompt.next_hdr_edit.setText("44. Pulse_Red_Auto_Pre_PGM")
+        prompt.rb_ctx_adjacent.setChecked(True)
+        prompt._on_submit()
+        assert prompt.context_mode == "adjacent"
+        assert prompt.context_filter == KeywordContextFilter(
+            prev_header="94. PI3B42",
+            current_header="70. NX3B03",
+            next_header="44. Pulse_Red_Auto_Pre_PGM",
+            mode="adjacent",
+        )
+        assert "Ctx(adjacent):" in prompt.context_label
+        prompt.close()
+
+        wafer_dlg = WaferKeywordFAResultsDialog(
+            scan_all, context_label="Ctx(between): ↑94. PI3B42", theme=theme
+        )
+        assert wafer_dlg.model.columnCount() == 8
+        assert wafer_dlg.model.rowCount() == 2
+        assert wafer_dlg.context_combo.count() == 3  # All + 2 distinct context chains
+        wafer_dlg.context_combo.setCurrentIndex(1)
+        assert wafer_dlg.model.rowCount() == 1
+        wafer_dlg.context_combo.setCurrentIndex(0)
+        assert wafer_dlg.model.rowCount() == 2
+        wafer_dlg.filter_edit.setText("107. QP3B32")
+        assert wafer_dlg.model.rowCount() == 1
+
+        if idx == 0:
+            csv_out = tmp_path / "fa_ctx.csv"
+            from PySide6.QtWidgets import QFileDialog
+
+            monkeypatch.setattr(
+                QFileDialog,
+                "getSaveFileName",
+                staticmethod(lambda *a, **kw: (str(csv_out), "CSV Files (*.csv)")),
+            )
+            wafer_dlg._export_csv()
+            csv_lines = csv_out.read_text(encoding="utf-8").splitlines()
+            assert csv_lines[0] == "X,Y,Bin,Site,Shot,PrevHeader,CurrentHeader,NextHeader,MatchedLine"
+            assert "107. QP3B32 test" in csv_lines[1]
+            assert "44. Pulse_Red_Auto_Pre_PGM test" in csv_lines[1]
+            monkeypatch.undo()
+        wafer_dlg.close()
+
+    # 2. DatalogDialog right-click context emit + single-die DieKeywordMatchesDialog context filter
+    ext = store.extract_die(
+        die.site,
+        die.sysdut,
+        die.x,
+        die.y,
+        die.shot,
+        include_shot_headers=True,
+        strip_prefix=True,
+    )
+    d_dlg = DatalogDialog(ext, die, theme=LIGHT_THEME)
+    d_dlg.jump_to_line(8)  # line 8 is Occ #1 (1-based)
+    captured_ctx: list[tuple[str, str, str, str]] = []
+    d_dlg.keywordFaWithContextRequested.connect(
+        lambda kw, p, c, n: captured_ctx.append((kw, p, c, n))
+    )
+    d_dlg._emit_keyword_fa_from_cursor()
+    assert len(captured_ctx) == 1
+    assert captured_ctx[0] == (
+        "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+        "107. QP3B32 test",
+        "70. NX3B03 test",
+        "44. Pulse_Red_Auto_Pre_PGM test",
+    )
+
+    die_matches_dlg = d_dlg.open_keyword_matches("NX3B03 Read")
+    assert isinstance(die_matches_dlg, DieKeywordMatchesDialog)
+    assert die_matches_dlg.model.columnCount() == 5
+    assert die_matches_dlg.model.rowCount() == 2
+    assert die_matches_dlg.context_combo.count() == 3
+    die_matches_dlg.context_combo.setCurrentIndex(1)
+    assert die_matches_dlg.model.rowCount() == 1
+    die_matches_dlg.close()
+    d_dlg.close()
+
+    # 3. MainWindow _on_keyword_fa_with_context_requested opens non-modal prompt & updates in place
+    from PySide6.QtCore import Qt
+
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(synthetic_wmd)
+    win._on_keyword_fa_with_context_requested(
+        "NX3B03 Read",
+        "107. QP3B32 test",
+        "70. NX3B03 test",
+        "44. Pulse_Red_Auto_Pre_PGM test",
+    )
+    app.processEvents()
+    p1 = win._fa_prompt_dlg
+    assert p1 is not None
+    assert p1.parent() is None
+    assert p1.windowModality() == Qt.WindowModality.NonModal
+    assert p1.kw_edit.text() == "NX3B03 Read"
+    assert p1.prev_hdr_edit is not None and p1.prev_hdr_edit.text() == "107. QP3B32 test"
+    assert p1.cur_hdr_edit is not None and p1.cur_hdr_edit.text() == "70. NX3B03 test"
+    assert p1.next_hdr_edit is not None and p1.next_hdr_edit.text() == "44. Pulse_Red_Auto_Pre_PGM test"
+
+    # Calling again while prompt is still open reuses same window & updates presets in place
+    win._on_keyword_fa_with_context_requested(
+        "Vread",
+        "10. Alpha test",
+        "15. Mid test",
+        "20. Beta test",
+    )
+    app.processEvents()
+    assert win._fa_prompt_dlg is p1
+    assert p1.kw_edit.text() == "Vread"
+    assert p1.prev_hdr_edit.text() == "10. Alpha test"
+    assert p1.cur_hdr_edit.text() == "15. Mid test"
+    assert p1.next_hdr_edit.text() == "20. Beta test"
+    win.close()
+    app.processEvents()

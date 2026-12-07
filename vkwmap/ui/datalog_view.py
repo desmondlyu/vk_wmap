@@ -32,7 +32,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.model import Die
-from ..datalog.index import DatalogExtractResult, locate_matching_line
+from ..datalog.index import (
+    DatalogExtractResult,
+    KeywordContextFilter,
+    get_line_header_context,
+    locate_matching_line,
+    search_die_lines_with_context,
+)
 from ..datalog.parametric import (
     DatalogViewMode,
     extract_test_headers,
@@ -54,6 +60,7 @@ class DatalogDialog(QDialog):
 
     closed = Signal(object)
     extractParamRequested = Signal(str, str)
+    keywordFaWithContextRequested = Signal(str, str, str, str)
 
     def __init__(
         self,
@@ -68,6 +75,7 @@ class DatalogDialog(QDialog):
         self._die = die
         self._theme = theme
         self._match_dialogs: list[DieKeywordMatchesDialog] = []
+        self._kw_prompt_dlg: KeywordFAPromptDialog | None = None
         self._closed_emitted = False
         self._view_mode: DatalogViewMode = "all"
         self._test_headers = extract_test_headers(result.lines)
@@ -458,6 +466,29 @@ class DatalogDialog(QDialog):
             return
         self.extractParamRequested.emit(line_text, enclosing_hdr)
 
+    def _emit_keyword_fa_from_cursor(self) -> None:
+        if not self._visible_orig_lines:
+            return
+        cursor = self.editor.textCursor()
+        blk = max(
+            0,
+            min(len(self._visible_orig_lines) - 1, cursor.blockNumber()),
+        )
+        orig_ln = self._visible_orig_lines[blk]
+        kw = ""
+        if cursor.hasSelection():
+            for seg in cursor.selectedText().replace("\u2029", "\n").splitlines():
+                s = seg.strip()
+                if s:
+                    kw = s
+                    break
+        if not kw:
+            kw = self._result.lines[orig_ln - 1].strip()
+        if not kw:
+            return
+        prev_hdr, cur_hdr, next_hdr = get_line_header_context(self._result.lines, orig_ln)
+        self.keywordFaWithContextRequested.emit(kw, prev_hdr, cur_hdr, next_hdr)
+
     def _on_editor_context_menu(self, pos: QPoint) -> None:
         cursor = self.editor.textCursor()
         if not cursor.hasSelection():
@@ -465,11 +496,15 @@ class DatalogDialog(QDialog):
         menu = self.editor.createStandardContextMenu()
         act_extract = menu.addAction("Extract Parameter from This Line...")
         act_extract.triggered.connect(self._emit_extract_param_from_cursor)
+        act_kw_ctx = menu.addAction("Keyword FA with Context from This Line...")
+        act_kw_ctx.triggered.connect(self._emit_keyword_fa_from_cursor)
         first_act = menu.actions()[0] if menu.actions() else None
-        if first_act is not None and first_act is not act_extract:
+        if first_act is not None and first_act not in (act_extract, act_kw_ctx):
             menu.removeAction(act_extract)
+            menu.removeAction(act_kw_ctx)
             sep = menu.insertSeparator(first_act)
             menu.insertAction(sep, act_extract)
+            menu.insertAction(sep, act_kw_ctx)
         menu.exec(self.editor.mapToGlobal(pos))
 
     def locate_match_line(
@@ -488,40 +523,50 @@ class DatalogDialog(QDialog):
             occ_index=occ_index,
         )
 
-    def open_keyword_matches(
+    def _on_kw_prompt_finished(self, prompt: KeywordFAPromptDialog) -> None:
+        if self._kw_prompt_dlg is prompt:
+            self._kw_prompt_dlg = None
+        prompt.deleteLater()
+
+    def _on_kw_prompt_accepted(
         self,
-        keyword: str | None = None,
+        prompt: KeywordFAPromptDialog,
         *,
         case_sensitive: bool = False,
-    ) -> DieKeywordMatchesDialog | None:
-        """Search current die lines for a keyword and list every match in a popup window."""
-        kw = (keyword if keyword is not None else self.search_edit.text()).strip()
+        context_filter: KeywordContextFilter | None = None,
+    ) -> None:
+        kw = prompt.keyword.strip()
         if not kw:
-            prompt = KeywordFAPromptDialog(
-                title=f"Keyword Search — Die X:{self._die.x}, Y:{self._die.y}",
-                initial_keyword="",
-                theme=self._theme,
-                parent=self,
-            )
-            try:
-                if not prompt.exec():
-                    return None
-                kw = prompt.keyword
-                self.search_edit.setText(kw)
-            finally:
-                prompt.deleteLater()
+            return
+        ctx = context_filter if context_filter is not None else getattr(prompt, "context_filter", None)
+        self.search_edit.setText(kw)
+        self._show_keyword_matches_dialog(
+            kw,
+            case_sensitive=case_sensitive,
+            context_filter=ctx,
+        )
 
-        if case_sensitive:
-            rows = [(idx, ln) for idx, ln in enumerate(self._result.lines, 1) if kw in ln]
-        else:
-            needle = kw.lower()
-            rows = [(idx, ln) for idx, ln in enumerate(self._result.lines, 1) if needle in ln.lower()]
+    def _show_keyword_matches_dialog(
+        self,
+        kw: str,
+        *,
+        case_sensitive: bool = False,
+        context_filter: KeywordContextFilter | None = None,
+    ) -> DieKeywordMatchesDialog | None:
+        rows = search_die_lines_with_context(
+            self._result.lines,
+            kw,
+            case_sensitive=case_sensitive,
+            context_filter=context_filter,
+        )
+        ctx_label = context_filter.summary_label() if context_filter is not None else ""
 
         if not rows:
+            ctx_note = f" ({ctx_label})" if ctx_label else ""
             QMessageBox.information(
                 self,
                 "Keyword Matches",
-                f"No lines matched '{kw}' in Die X:{self._die.x}, Y:{self._die.y}.",
+                f"No lines matched '{kw}'{ctx_note} in Die X:{self._die.x}, Y:{self._die.y}.",
             )
             return None
 
@@ -529,8 +574,9 @@ class DatalogDialog(QDialog):
             self._die,
             kw,
             rows,
+            context_label=ctx_label,
             theme=self._theme,
-            parent=self,
+            parent=None,
         )
         dlg.lineSelected.connect(self._jump_and_focus)
         dlg.finished.connect(
@@ -542,6 +588,52 @@ class DatalogDialog(QDialog):
         dlg.show()
         dlg.raise_()
         return dlg
+
+    def open_keyword_matches(
+        self,
+        keyword: str | None = None,
+        *,
+        case_sensitive: bool = False,
+        context_filter: KeywordContextFilter | None = None,
+    ) -> DieKeywordMatchesDialog | None:
+        """Search current die lines for a keyword and list every match in a popup window."""
+        kw = (keyword if keyword is not None else self.search_edit.text()).strip()
+        if not kw:
+            existing = self._kw_prompt_dlg
+            if existing is not None:
+                if existing.isMinimized():
+                    existing.setWindowState(
+                        existing.windowState() & ~Qt.WindowState.WindowMinimized
+                    )
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return None
+            prompt = KeywordFAPromptDialog(
+                title=f"Keyword Search — Die X:{self._die.x}, Y:{self._die.y}",
+                initial_keyword="",
+                show_scope_filters=False,
+                show_context_filters=True,
+                theme=self._theme,
+                parent=None,
+            )
+            self._kw_prompt_dlg = prompt
+            prompt.accepted.connect(
+                lambda p=prompt, cs=case_sensitive, cf=context_filter: self._on_kw_prompt_accepted(
+                    p, case_sensitive=cs, context_filter=cf
+                )
+            )
+            prompt.finished.connect(lambda _r, p=prompt: self._on_kw_prompt_finished(p))
+            prompt.show()
+            prompt.raise_()
+            prompt.activateWindow()
+            return None
+
+        return self._show_keyword_matches_dialog(
+            kw,
+            case_sensitive=case_sensitive,
+            context_filter=context_filter,
+        )
 
     def _jump_and_focus(self, line_no: int) -> None:
         if self.isMinimized():
@@ -555,6 +647,11 @@ class DatalogDialog(QDialog):
         if self._closed_emitted:
             return
         self._closed_emitted = True
+        if self._kw_prompt_dlg is not None:
+            pd = self._kw_prompt_dlg
+            self._kw_prompt_dlg = None
+            pd.close()
+            pd.deleteLater()
         for child in list(self._match_dialogs):
             child.close()
         self._match_dialogs.clear()

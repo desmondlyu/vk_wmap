@@ -5,7 +5,7 @@
 ### *把 T5830 晶圓圖、Per-Site 熱力／測時分析與 Site Datalog EFA 接成一條順手的桌面流程。*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-blue.svg)](https://github.com/desmondlyu/vk_wmap/releases/latest)
+[![Release: v1.0.1](https://img.shields.io/badge/Release-v1.0.1-blue.svg)](https://github.com/desmondlyu/vk_wmap/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](pyproject.toml)
 [![UI: PySide6](https://img.shields.io/badge/UI-PySide6-green.svg)](vkwmap/ui/main_window.py)
 [![Dev Version: 1129_26](https://img.shields.io/badge/Dev%20Version-1129__26-informational.svg)](vkwmap/ui/about_dialog.py)
@@ -32,7 +32,7 @@
 
 | 啟動方式 | 適用對象 | 說明 |
 | :-- | :-- | :-- |
-| **Windows 免安裝版**（`VK_WMap.exe`） | 一般工程／分析人員（推薦） | 至 [GitHub Releases](https://github.com/desmondlyu/vk_wmap/releases/latest) 下載 `VK_WMap_v1.0.0_win64.zip` 解壓執行，內建啟動自動檢查更新 |
+| **Windows 免安裝版**（`VK_WMap.exe`） | 一般工程／分析人員（推薦） | 至 [GitHub Releases](https://github.com/desmondlyu/vk_wmap/releases/latest) 下載 `VK_WMap_v1.0.1_win64.zip` 解壓執行，內建啟動自動檢查更新 |
 | **Python 原始碼啟動**（`python -m vkwmap`） | 本機已裝 Python / 開發環境 | 透過 `pip install -e .` 安裝後啟動桌面介面 |
 
 ### Windows PowerShell 原始碼啟動

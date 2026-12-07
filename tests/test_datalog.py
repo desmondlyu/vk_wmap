@@ -472,3 +472,180 @@ def test_scan_total_test_time_wafer_primary_and_fallback(tmp_path: Path) -> None
     fb_mat = fb_store.scan_total_test_time_wafer([1])
     assert fb_mat.source == "Current DUT Test Time"
     assert fb_mat.times[(1, 1)] == 662.0
+
+
+def test_keyword_fa_header_context_between_adjacent_and_exact_occ_index(
+    tmp_path: Path,
+) -> None:
+    from vkwmap.datalog.index import (
+        KeywordContextFilter,
+        get_line_header_context,
+        search_die_lines_with_context,
+    )
+
+    log_path = tmp_path / "CTX_S0001.txt"
+    log_path.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:START",
+                "G:----:----,----:001:////////////////////////   15, Pre_PGM ////////////////////////",
+                "G:----:----,----:001:############   15. Pre_PGM test  ############",
+                "T:0001:0010,0020:001:Pass Pre_PGM",
+                # Occ #0 of target line (under 15 -> 70 -> 22)
+                "G:----:----,----:001:############   70. NX3B03 test  ############",
+                "T:0001:0010,0020:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "G:----:----,----:001:############   22. Sector_Erase test  ############",
+                "T:0001:0010,0020:001:Pass Sector_Erase",
+                # Target bracket: 94. PI3B42 -> 107. QP3B32 -> 70. NX3B03 (Occ #1) -> 44. Pulse_Red_Auto_Pre_PGM
+                "G:----:----,----:001:############   94. PI3B42 test  ############",
+                "T:0001:0010,0020:001:Pass PI3B42",
+                "G:----:----,----:001:////////////////////////  107, QP3B32 ////////////////////////",
+                "G:----:----,----:001:############  107. QP3B32 test  ############",
+                "T:0001:0010,0020:001:Pass QP3B32",
+                "G:----:----,----:001:////////////////////////   70, NX3B03 ////////////////////////",
+                "G:----:----,----:001:############   70. NX3B03 test  ############",
+                "T:0001:0010,0020:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "G:----:----,----:001:////////////////////////   44, Pulse_Red_Auto_Pre_PGM ////////////////////////",
+                "G:----:----,----:001:############   44. Pulse_Red_Auto_Pre_PGM test  ############",
+                "T:0001:0010,0020:001:Perform 2 Pulse Red Auto Pre PGM",
+                # Occ #2 after 44 -> 70 -> 88 (//// Fake_Header //// must be ignored)
+                "G:----:----,----:001:////////////   999, Fake_Slash_Header ////////////",
+                "G:----:----,----:001:############   70. NX3B03 test  ############",
+                "T:0001:0010,0020:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "G:----:----,----:001:############   88. Final_Read test  ############",
+                "E:0001:0010,0020:001:DUT1, @Bin = 96",
+                # Shot 2: repeated [A -> Mid(X) -> B -> Mid(Y) -> A -> Mid(Z) -> B] to test strict bracket isolation
+                "G:----:----,----:002:############   10. Alpha test  ############",
+                "G:----:----,----:002:############   15. Mid test  ############",
+                "T:0001:0012,0020:002:TARGET_DUP step=X",
+                "G:----:----,----:002:############   20. Beta test  ############",
+                "G:----:----,----:002:############   15. Mid test  ############",
+                "T:0001:0012,0020:002:TARGET_DUP step=Y",
+                "G:----:----,----:002:############   10. Alpha test  ############",
+                "G:----:----,----:002:############   15. Mid test  ############",
+                "T:0001:0012,0020:002:TARGET_DUP step=Z",
+                "G:----:----,----:002:############   20. Beta test  ############",
+                "E:0001:0012,0020:002:DUT1, @Bin = 96",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+    die1 = Die(x=10, y=20, bin=96, testresult=2, site=1, sitedut=1, sysdut=1, shot=0, order=0)
+    die2 = Die(x=12, y=20, bin=96, testresult=2, site=1, sitedut=1, sysdut=1, shot=1, order=1)
+    store = DatalogStore(search_dir=tmp_path, lot="CTX")
+    target_kw = "NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)"
+
+    # 1. Unfiltered scan collects all 3 occurrences with surrounding headers & //// ignored
+    unfiltered = store.scan_keyword_lines_wafer([die1], target_kw)
+    assert [m.occ_index for m in unfiltered.matches] == [0, 1, 2]
+    assert unfiltered.matches[0].prev_header == "15. Pre_PGM test"
+    assert unfiltered.matches[0].test_header == "70. NX3B03 test"
+    assert unfiltered.matches[0].next_header == "22. Sector_Erase test"
+    assert unfiltered.matches[1].prev_header == "107. QP3B32 test"
+    assert unfiltered.matches[1].test_header == "70. NX3B03 test"
+    assert unfiltered.matches[1].next_header == "44. Pulse_Red_Auto_Pre_PGM test"
+    assert unfiltered.matches[2].prev_header == "44. Pulse_Red_Auto_Pre_PGM test"
+    assert unfiltered.matches[2].next_header == "88. Final_Read test"
+
+    # 2. Between mode with raw pasted #### headers catches Occ #1 across intermediate 107. QP3B32
+    ctx_between = KeywordContextFilter(
+        prev_header="############   94. PI3B42 test  ############",
+        next_header="############   44. Pulse_Red_Auto_Pre_PGM test  ############",
+        mode="between",
+    )
+    res_between = store.scan_keyword_lines_wafer(
+        [die1], target_kw, context_filter=ctx_between
+    )
+    assert len(res_between.matches) == 1
+    hit = res_between.matches[0]
+    assert hit.occ_index == 1  # NOT 0!
+    assert hit.prev_header == "107. QP3B32 test"
+    assert hit.next_header == "44. Pulse_Red_Auto_Pre_PGM test"
+
+    ext_res, line_no = store.extract_die_and_locate_line(
+        die1.site,
+        die1.sysdut,
+        die1.x,
+        die1.y,
+        die1.shot,
+        target_text=hit.line_text,
+        target_kind=hit.kind,
+        occ_index=hit.occ_index,
+    )
+    assert line_no == 16  # 1-based line of Occ #1 inside die1 extract
+    assert ext_res.lines[line_no - 2] == "############   70. NX3B03 test  ############"
+    assert ext_res.lines[line_no - 5] == "############  107. QP3B32 test  ############"
+
+    # 3. Adjacent mode rejects non-adjacent 94 -> 44, accepts exact 107 -> 44
+    res_adj_miss = store.scan_keyword_lines_wafer(
+        [die1],
+        target_kw,
+        context_filter=KeywordContextFilter(
+            prev_header="94. PI3B42",
+            next_header="44. Pulse_Red_Auto_Pre_PGM",
+            mode="adjacent",
+        ),
+    )
+    assert res_adj_miss.matches == []
+
+    res_adj_hit = store.scan_keyword_lines_wafer(
+        [die1],
+        target_kw,
+        context_filter=KeywordContextFilter(
+            prev_header="107. QP3B32",
+            next_header="44. Pulse_Red_Auto_Pre_PGM",
+            mode="adjacent",
+        ),
+    )
+    assert [m.occ_index for m in res_adj_hit.matches] == [1]
+
+    # 4. Single-side context filters
+    assert [
+        m.occ_index
+        for m in store.scan_keyword_lines_wafer(
+            [die1], target_kw, context_filter=KeywordContextFilter(prev_header="107. QP3B32")
+        ).matches
+    ] == [1, 2]
+    assert [
+        m.occ_index
+        for m in store.scan_keyword_lines_wafer(
+            [die1], target_kw, context_filter=KeywordContextFilter(next_header="22. Sector_Erase")
+        ).matches
+    ] == [0]
+    assert [
+        m.occ_index
+        for m in store.scan_keyword_lines_wafer(
+            [die1], target_kw, context_filter=KeywordContextFilter(current_header="70. NX3B03")
+        ).matches
+    ] == [0, 1, 2]
+
+    # 5. Repeated [Alpha -> Beta] brackets exclude step=Y sitting between Beta and next Alpha
+    res_bracket = store.scan_keyword_lines_wafer(
+        [die2],
+        "TARGET_DUP",
+        context_filter=KeywordContextFilter(
+            prev_header="10. Alpha", next_header="20. Beta", mode="between"
+        ),
+    )
+    assert [m.line_text for m in res_bracket.matches] == [
+        "TARGET_DUP step=X",
+        "TARGET_DUP step=Z",
+    ]
+
+    # 6. Single-die line search & cursor context helper
+    die_lines = ext_res.lines
+    p_h, c_h, n_h = get_line_header_context(die_lines, line_no)
+    assert (p_h, c_h, n_h) == (
+        "107. QP3B32 test",
+        "70. NX3B03 test",
+        "44. Pulse_Red_Auto_Pre_PGM test",
+    )
+    die_hits = search_die_lines_with_context(
+        die_lines, target_kw, context_filter=ctx_between
+    )
+    assert len(die_hits) == 1
+    assert die_hits[0].line_no == line_no
+    assert die_hits[0].prev_header == "107. QP3B32 test"
+    assert die_hits[0].next_header == "44. Pulse_Red_Auto_Pre_PGM test"

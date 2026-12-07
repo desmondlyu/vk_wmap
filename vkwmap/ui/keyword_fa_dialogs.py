@@ -26,6 +26,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -39,6 +41,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSplitter,
     QTableView,
@@ -51,7 +54,15 @@ from PySide6.QtWidgets import (
 
 from ..core.binspec import parse_bin_spec
 from ..core.model import Die
-from ..datalog.index import EfaLineMatch, KeywordLineMatch, WaferEfaScanResult, WaferKeywordScanResult
+from ..datalog.index import (
+    ContextMatchMode,
+    DieKeywordLineMatch,
+    EfaLineMatch,
+    KeywordContextFilter,
+    KeywordLineMatch,
+    WaferEfaScanResult,
+    WaferKeywordScanResult,
+)
 from ..ui_common.theme import DARK_THEME, ThemeTokens
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
 from .report_charts import _fmt_tick, _nice_ceil
@@ -224,8 +235,18 @@ class _MultiSelectDropdown(QToolButton):
         return self._list.count()
 
 
+def _format_context_combo_label(
+    prev_hdr: str, cur_hdr: str, next_hdr: str, count: int
+) -> str:
+    """Format `(prev, cur, next)` header chain concisely for the result filter combo."""
+    p = prev_hdr or "—"
+    c = cur_hdr or "—"
+    n = next_hdr or "—"
+    return f"{p}  →  {c}  →  {n}  ({count:,})"
+
+
 class KeywordFAPromptDialog(QDialog):
-    """Keyword prompt supporting optional Site and Data Bin scope filters."""
+    """Keyword prompt supporting optional Site, Data Bin, and test-header context filters."""
 
     def __init__(
         self,
@@ -236,6 +257,11 @@ class KeywordFAPromptDialog(QDialog):
         available_dies: Sequence[Die] = (),
         initial_site_spec: str = "",
         initial_bin_spec: str = "",
+        show_context_filters: bool = True,
+        initial_prev_header: str = "",
+        initial_current_header: str = "",
+        initial_next_header: str = "",
+        initial_context_mode: ContextMatchMode = "between",
         theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
@@ -247,6 +273,7 @@ class KeywordFAPromptDialog(QDialog):
         )
         self._all_sites_count = len({d.site for d in self._available_dies if d.site > 0})
         self._show_scope_filters = show_scope_filters
+        self._show_context_filters = show_context_filters
         self._syncing = False
 
         self.keyword: str = ""
@@ -255,10 +282,27 @@ class KeywordFAPromptDialog(QDialog):
         self.site_spec: str = ""
         self.bin_spec: str = ""
         self.scope_label: str = ""
+        self.prev_header: str = ""
+        self.current_header: str = ""
+        self.next_header: str = ""
+        self.context_mode: ContextMatchMode = initial_context_mode
+        self.context_filter: KeywordContextFilter = KeywordContextFilter(mode=initial_context_mode)
+        self.context_label: str = ""
 
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setWindowTitle(title)
         self.setWindowIcon(svg_qicon("search_fa", theme=theme, size=20))
-        if show_scope_filters:
+        if show_scope_filters and show_context_filters:
+            self.resize(620, 410)
+        elif show_context_filters:
+            self.resize(580, 290)
+        elif show_scope_filters:
             self.resize(540, 235)
         else:
             self.resize(460, 120)
@@ -267,10 +311,12 @@ class KeywordFAPromptDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
 
+        label_w = 108 if (show_scope_filters or show_context_filters) else 0
+
         row_kw = QHBoxLayout()
         lbl_kw = QLabel("Keyword:", self)
-        if show_scope_filters:
-            lbl_kw.setFixedWidth(68)
+        if label_w:
+            lbl_kw.setFixedWidth(label_w)
         row_kw.addWidget(lbl_kw)
         self.kw_edit = QLineEdit(initial_keyword, self)
         self.kw_edit.setPlaceholderText("Enter keyword to list all matching lines...")
@@ -298,7 +344,7 @@ class KeywordFAPromptDialog(QDialog):
 
             row_site = QHBoxLayout()
             lbl_site = QLabel("Site:", self)
-            lbl_site.setFixedWidth(68)
+            lbl_site.setFixedWidth(label_w)
             self.site_dropdown = _MultiSelectDropdown(
                 site_items, placeholder="Select Site", theme=theme, parent=self
             )
@@ -318,7 +364,7 @@ class KeywordFAPromptDialog(QDialog):
 
             row_bin = QHBoxLayout()
             lbl_bin = QLabel("Data Bin:", self)
-            lbl_bin.setFixedWidth(68)
+            lbl_bin.setFixedWidth(label_w)
             self.bin_dropdown = _MultiSelectDropdown(
                 bin_items, placeholder="Select Bin", theme=theme, parent=self
             )
@@ -355,6 +401,90 @@ class KeywordFAPromptDialog(QDialog):
             self._sync_from_text(self.site_edit, self.site_dropdown)
             self._sync_from_text(self.bin_edit, self.bin_dropdown)
             self._refresh_scope_preview()
+
+        self.prev_hdr_edit: QLineEdit | None = None
+        self.cur_hdr_edit: QLineEdit | None = None
+        self.next_hdr_edit: QLineEdit | None = None
+        self.rb_ctx_between: QRadioButton | None = None
+        self.rb_ctx_adjacent: QRadioButton | None = None
+
+        if show_context_filters:
+            sep = QFrame(self)
+            sep.setFrameShape(QFrame.Shape.HLine)
+            sep.setFrameShadow(QFrame.Shadow.Sunken)
+            layout.addWidget(sep)
+
+            ctx_note = QLabel(
+                "Test Header Context (Optional — paste #### header or partial test name):",
+                self,
+            )
+            ctx_note.setObjectName("inspectorMeta")
+            layout.addWidget(ctx_note)
+
+            def _make_ctx_row(
+                label_text: str, initial_val: str, placeholder: str, clear_tip: str
+            ) -> QLineEdit:
+                row = QHBoxLayout()
+                lbl = QLabel(label_text, self)
+                lbl.setFixedWidth(label_w)
+                edit = QLineEdit(initial_val, self)
+                edit.setPlaceholderText(placeholder)
+                btn = QPushButton("", self)
+                btn.setToolTip(clear_tip)
+                btn.setIcon(svg_qicon("clear", theme=theme, size=15))
+                btn.setIconSize(QSize(15, 15))
+                btn.setFixedWidth(30)
+                btn.clicked.connect(edit.clear)
+                edit.returnPressed.connect(self._on_submit)
+                row.addWidget(lbl)
+                row.addWidget(edit, 1)
+                row.addWidget(btn)
+                layout.addLayout(row)
+                return edit
+
+            self.prev_hdr_edit = _make_ctx_row(
+                "↑ Prev Header:",
+                initial_prev_header,
+                "e.g. 94. PI3B42 or ############ 94. PI3B42 test ############",
+                "Clear Prev Header filter",
+            )
+            self.cur_hdr_edit = _make_ctx_row(
+                "● Current Header:",
+                initial_current_header,
+                "e.g. 70. NX3B03 (enclosing test header of target line)",
+                "Clear Current Header filter",
+            )
+            self.next_hdr_edit = _make_ctx_row(
+                "↓ Next Header:",
+                initial_next_header,
+                "e.g. 44. Pulse_Red_Auto_Pre_PGM",
+                "Clear Next Header filter",
+            )
+
+            mode_row = QHBoxLayout()
+            lbl_mode = QLabel("Context Mode:", self)
+            lbl_mode.setFixedWidth(label_w)
+            self.rb_ctx_between = QRadioButton("Between (Prev … Next)", self)
+            self.rb_ctx_between.setToolTip(
+                "Match lines inside [Prev ... Next] even if intermediate test headers appear in between"
+            )
+            self.rb_ctx_adjacent = QRadioButton("Strict Adjacent (±1)", self)
+            self.rb_ctx_adjacent.setToolTip(
+                "Match only when Prev and Next are the immediately neighboring #### headers"
+            )
+            mode_grp = QButtonGroup(self)
+            mode_grp.setExclusive(True)
+            mode_grp.addButton(self.rb_ctx_between)
+            mode_grp.addButton(self.rb_ctx_adjacent)
+            if initial_context_mode == "adjacent":
+                self.rb_ctx_adjacent.setChecked(True)
+            else:
+                self.rb_ctx_between.setChecked(True)
+            mode_row.addWidget(lbl_mode)
+            mode_row.addWidget(self.rb_ctx_between)
+            mode_row.addWidget(self.rb_ctx_adjacent)
+            mode_row.addStretch(1)
+            layout.addLayout(mode_row)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -498,8 +628,68 @@ class KeywordFAPromptDialog(QDialog):
             self.bin_spec = b_raw
             self.scope_label = " | ".join(parts)
 
+        if self._show_context_filters:
+            prev_hdr = self.prev_hdr_edit.text().strip() if self.prev_hdr_edit is not None else ""
+            cur_hdr = self.cur_hdr_edit.text().strip() if self.cur_hdr_edit is not None else ""
+            next_hdr = self.next_hdr_edit.text().strip() if self.next_hdr_edit is not None else ""
+            for fld_name, val in (
+                ("Prev Header", prev_hdr),
+                ("Current Header", cur_hdr),
+                ("Next Header", next_hdr),
+            ):
+                if val:
+                    try:
+                        val.encode("latin-1")
+                    except UnicodeEncodeError:
+                        QMessageBox.warning(
+                            self,
+                            self.windowTitle(),
+                            f"{fld_name} must contain only ASCII / Latin-1 characters.",
+                        )
+                        return
+            ctx_mode: ContextMatchMode = (
+                "adjacent"
+                if (self.rb_ctx_adjacent is not None and self.rb_ctx_adjacent.isChecked())
+                else "between"
+            )
+            self.prev_header = prev_hdr
+            self.current_header = cur_hdr
+            self.next_header = next_hdr
+            self.context_mode = ctx_mode
+            self.context_filter = KeywordContextFilter(
+                prev_header=prev_hdr,
+                current_header=cur_hdr,
+                next_header=next_hdr,
+                mode=ctx_mode,
+            )
+            self.context_label = self.context_filter.summary_label()
+
         self.keyword = kw
         self.accept()
+
+    def apply_presets(
+        self,
+        *,
+        keyword: str | None = None,
+        prev_header: str | None = None,
+        current_header: str | None = None,
+        next_header: str | None = None,
+        context_mode: ContextMatchMode | None = None,
+    ) -> None:
+        """Update prompt fields in-place when reusing an open non-modal prompt."""
+        if keyword is not None:
+            self.kw_edit.setText(keyword)
+        if prev_header is not None and self.prev_hdr_edit is not None:
+            self.prev_hdr_edit.setText(prev_header)
+        if current_header is not None and self.cur_hdr_edit is not None:
+            self.cur_hdr_edit.setText(current_header)
+        if next_header is not None and self.next_hdr_edit is not None:
+            self.next_hdr_edit.setText(next_header)
+        if context_mode is not None:
+            if context_mode == "adjacent" and self.rb_ctx_adjacent is not None:
+                self.rb_ctx_adjacent.setChecked(True)
+            elif self.rb_ctx_between is not None:
+                self.rb_ctx_between.setChecked(True)
 
 
 class CenteredProgressDialog(QDialog):
@@ -522,6 +712,13 @@ class CenteredProgressDialog(QDialog):
         self._active = True
         self._force_close = False
 
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setWindowTitle(title)
         self.setWindowIcon(svg_qicon("search_fa", theme=theme, size=20))
         self.setWindowModality(Qt.WindowModality.WindowModal)
@@ -619,61 +816,126 @@ class CenteredProgressDialog(QDialog):
         super().closeEvent(event)
 
 
-class _DieMatchesModel(QAbstractTableModel):
-    """Virtual table model for single-die keyword line matches."""
+def _populate_context_combo(
+    combo: QComboBox, triples: Iterable[tuple[str, str, str]]
+) -> None:
+    """Populate a context filter QComboBox with `(prev, cur, next)` counts."""
+    counts = Counter(triples)
+    total = sum(counts.values())
+    combo.clear()
+    combo.addItem(f"All Contexts ({total:,})", None)
+    for (p, c, n), cnt in counts.most_common():
+        combo.addItem(_format_context_combo_label(p, c, n, cnt), (p, c, n))
 
-    def __init__(self, rows: list[tuple[int, str]], theme: ThemeTokens) -> None:
+
+class _DieMatchesModel(QAbstractTableModel):
+    """Virtual table model for single-die keyword line matches with test-header context."""
+
+    def __init__(
+        self,
+        rows: Sequence[DieKeywordLineMatch | tuple[int, str]],
+        theme: ThemeTokens,
+    ) -> None:
         super().__init__()
-        self._all_rows = rows
-        self._rows = rows
+        normalized: list[DieKeywordLineMatch] = []
+        for item in rows:
+            if isinstance(item, DieKeywordLineMatch):
+                normalized.append(item)
+            else:
+                normalized.append(DieKeywordLineMatch(line_no=item[0], line_text=item[1]))
+        self._all_rows: list[DieKeywordLineMatch] = normalized
+        self._rows: list[DieKeywordLineMatch] = normalized
         self._theme = theme
         self._mono = QFont("Consolas", 10)
+        self._filter_text: str = ""
+        self._filter_ctx: tuple[str, str, str] | None = None
 
     def set_filter(self, text: str) -> None:
-        needle = text.strip().lower()
+        self.set_filters(text, self._filter_ctx)
+
+    def set_filters(self, text: str, context_key: tuple[str, str, str] | None) -> None:
+        self._filter_text = text.strip().lower()
+        self._filter_ctx = context_key
+        needle = self._filter_text
         self.beginResetModel()
-        if not needle:
+        if not needle and context_key is None:
             self._rows = self._all_rows
         else:
-            self._rows = [
-                r for r in self._all_rows if needle in r[1].lower() or needle in str(r[0])
-            ]
+            filtered: list[DieKeywordLineMatch] = []
+            for r in self._all_rows:
+                if context_key is not None and (
+                    r.prev_header,
+                    r.test_header,
+                    r.next_header,
+                ) != context_key:
+                    continue
+                if needle and not (
+                    needle in r.line_text.lower()
+                    or needle in str(r.line_no)
+                    or needle in r.prev_header.lower()
+                    or needle in r.test_header.lower()
+                    or needle in r.next_header.lower()
+                ):
+                    continue
+                filtered.append(r)
+            self._rows = filtered
         self.endResetModel()
 
     def line_no_at(self, row: int) -> int | None:
         if 0 <= row < len(self._rows):
-            return self._rows[row][0]
+            return self._rows[row].line_no
         return None
 
-    def all_rows(self) -> list[tuple[int, str]]:
+    def all_rows(self) -> list[DieKeywordLineMatch]:
         return self._rows
+
+    def all_unfiltered_rows(self) -> list[DieKeywordLineMatch]:
+        return self._all_rows
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else 2
+        return 0 if parent.isValid() else 5
 
     def headerData(
         self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
     ) -> Any:
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return ("Line #", "Matched Line")[section]
+            return ("Line #", "Prev Header", "Current Header", "Next Header", "Matched Line")[
+                section
+            ]
         return None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid():
             return None
-        line_no, text = self._rows[index.row()]
+        r = self._rows[index.row()]
         col = index.column()
         if role == Qt.ItemDataRole.DisplayRole:
-            return str(line_no) if col == 0 else text
+            if col == 0:
+                return str(r.line_no)
+            if col == 1:
+                return r.prev_header
+            if col == 2:
+                return r.test_header
+            if col == 3:
+                return r.next_header
+            return r.line_text
+        if role == Qt.ItemDataRole.ToolTipRole and col in (1, 2, 3, 4):
+            val = (r.prev_header, r.test_header, r.next_header, r.line_text)[col - 1]
+            return val or None
         if role == Qt.ItemDataRole.FontRole:
             return self._mono
         if role == Qt.ItemDataRole.TextAlignmentRole and col == 0:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        if role == Qt.ItemDataRole.ForegroundRole and col == 0:
-            return QColor(self._theme.accent)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == 0:
+                return QColor(self._theme.accent)
+            if col in (1, 3):
+                return QColor(self._theme.text_secondary)
+            if col == 2:
+                return QColor(self._theme.accent)
         return None
 
 
@@ -686,14 +948,16 @@ class DieKeywordMatchesDialog(QDialog):
         self,
         die: Die,
         keyword: str,
-        rows: list[tuple[int, str]],
+        rows: Sequence[DieKeywordLineMatch | tuple[int, str]],
         *,
+        context_label: str = "",
         theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._die = die
         self._keyword = keyword
+        self._context_label = context_label
         self._theme = theme
 
         self.setWindowFlags(
@@ -702,12 +966,13 @@ class DieKeywordMatchesDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
+        ctx_tag = f" [{context_label}]" if context_label else ""
         self.setWindowTitle(
-            f"Keyword Matches — Die X:{die.x}, Y:{die.y} (Bin {die.bin}) [{len(rows):,}]"
+            f"Keyword Matches — Die X:{die.x}, Y:{die.y} (Bin {die.bin}){ctx_tag} [{len(rows):,}]"
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowIcon(svg_qicon("search_fa", theme=theme, size=20))
-        self.resize(840, 480)
+        self.resize(1080, 520)
         self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
@@ -715,18 +980,35 @@ class DieKeywordMatchesDialog(QDialog):
 
         hdr = QHBoxLayout()
         self.summary_lbl = QLabel(
-            f"Die ({die.x}, {die.y})  |  Keyword: '{keyword}'  |  {len(rows):,} matching line(s) — click any row to jump",
+            f"Die ({die.x}, {die.y})  |  Keyword: '{keyword}'{ctx_tag}  |  {len(rows):,} matching line(s) — click any row to jump",
             self,
         )
         self.summary_lbl.setObjectName("inspectorMeta")
-        self.filter_edit = QLineEdit(self)
-        self.filter_edit.setPlaceholderText("Filter rows...")
-        self.filter_edit.setFixedWidth(220)
         hdr.addWidget(self.summary_lbl, 1)
-        hdr.addWidget(self.filter_edit)
         layout.addLayout(hdr)
 
         self.model = _DieMatchesModel(rows, theme)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        lbl_ctx = QLabel("Context:", self)
+        self.context_combo = QComboBox(self)
+        self.context_combo.setMinimumWidth(340)
+        _populate_context_combo(
+            self.context_combo,
+            (
+                (r.prev_header, r.test_header, r.next_header)
+                for r in self.model.all_unfiltered_rows()
+            ),
+        )
+        self.filter_edit = QLineEdit(self)
+        self.filter_edit.setPlaceholderText("Filter line # / header / text...")
+        self.filter_edit.setFixedWidth(240)
+        filter_row.addWidget(lbl_ctx)
+        filter_row.addWidget(self.context_combo, 1)
+        filter_row.addWidget(self.filter_edit)
+        layout.addLayout(filter_row)
+
         self.table = QTableView(self)
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -734,9 +1016,13 @@ class DieKeywordMatchesDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(22)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.table.horizontalHeader().resizeSection(0, 76)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.resizeSection(0, 68)
+        for col in (1, 2, 3):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            hh.resizeSection(col, 150)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.setAlternatingRowColors(False)
         layout.addWidget(self.table, 1)
 
@@ -753,19 +1039,26 @@ class DieKeywordMatchesDialog(QDialog):
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
 
-        self.filter_edit.textChanged.connect(self._on_filter_changed)
+        self.filter_edit.textChanged.connect(lambda _t: self._apply_filters())
+        self.context_combo.currentIndexChanged.connect(lambda _i: self._apply_filters())
         self.table.clicked.connect(self._on_row_clicked)
         self.table.activated.connect(self._on_row_clicked)
         btn_copy.clicked.connect(self._copy_all)
         btn_save.clicked.connect(self._save_txt)
         btn_close.clicked.connect(self.close)
 
-    def _on_filter_changed(self, text: str) -> None:
-        self.model.set_filter(text)
+    def _apply_filters(self) -> None:
+        raw_ctx = self.context_combo.currentData()
+        ctx_key = raw_ctx if isinstance(raw_ctx, tuple) and len(raw_ctx) == 3 else None
+        self.model.set_filters(self.filter_edit.text(), ctx_key)
+        ctx_tag = f" [{self._context_label}]" if self._context_label else ""
         self.summary_lbl.setText(
-            f"Die ({self._die.x}, {self._die.y})  |  Keyword: '{self._keyword}'  |  "
+            f"Die ({self._die.x}, {self._die.y})  |  Keyword: '{self._keyword}'{ctx_tag}  |  "
             f"{self.model.rowCount():,} shown — click any row to jump"
         )
+
+    def _on_filter_changed(self, text: str) -> None:
+        self.filter_edit.setText(text)
 
     def _on_row_clicked(self, index: QModelIndex) -> None:
         line_no = self.model.line_no_at(index.row())
@@ -773,7 +1066,15 @@ class DieKeywordMatchesDialog(QDialog):
             self.lineSelected.emit(line_no)
 
     def _format_lines(self) -> str:
-        return "\n".join(f"L{ln}: {txt}" for ln, txt in self.model.all_rows())
+        out: list[str] = []
+        for r in self.model.all_rows():
+            if r.prev_header or r.test_header or r.next_header:
+                out.append(
+                    f"L{r.line_no} [{r.prev_header} | {r.test_header} | {r.next_header}]: {r.line_text}"
+                )
+            else:
+                out.append(f"L{r.line_no}: {r.line_text}")
+        return "\n".join(out)
 
     def _copy_all(self) -> None:
         QApplication.clipboard().setText(self._format_lines())
@@ -796,7 +1097,7 @@ class DieKeywordMatchesDialog(QDialog):
 
 
 class _WaferMatchesModel(QAbstractTableModel):
-    """Virtualized model for wafer-wide Keyword FA match rows."""
+    """Virtualized model for wafer-wide Keyword FA match rows with header context."""
 
     def __init__(self, matches: list[KeywordLineMatch], theme: ThemeTokens) -> None:
         super().__init__()
@@ -804,21 +1105,40 @@ class _WaferMatchesModel(QAbstractTableModel):
         self._matches = matches
         self._theme = theme
         self._mono = QFont("Consolas", 10)
+        self._filter_text: str = ""
+        self._filter_ctx: tuple[str, str, str] | None = None
 
     def set_filter(self, text: str) -> None:
-        needle = text.strip().lower()
+        self.set_filters(text, self._filter_ctx)
+
+    def set_filters(self, text: str, context_key: tuple[str, str, str] | None) -> None:
+        self._filter_text = text.strip().lower()
+        self._filter_ctx = context_key
+        needle = self._filter_text
         self.beginResetModel()
-        if not needle:
+        if not needle and context_key is None:
             self._matches = self._all_matches
         else:
-            self._matches = [
-                m
-                for m in self._all_matches
-                if needle in m.line_text.lower()
-                or needle in f"{m.die.x},{m.die.y}"
-                or needle in str(m.die.bin if m.die.bin is not None else "")
-                or needle in str(m.die.site)
-            ]
+            filtered: list[KeywordLineMatch] = []
+            for m in self._all_matches:
+                if context_key is not None and (
+                    m.prev_header,
+                    m.test_header,
+                    m.next_header,
+                ) != context_key:
+                    continue
+                if needle and not (
+                    needle in m.line_text.lower()
+                    or needle in m.prev_header.lower()
+                    or needle in m.test_header.lower()
+                    or needle in m.next_header.lower()
+                    or needle in f"{m.die.x},{m.die.y}"
+                    or needle in str(m.die.bin if m.die.bin is not None else "")
+                    or needle in str(m.die.site)
+                ):
+                    continue
+                filtered.append(m)
+            self._matches = filtered
         self.endResetModel()
 
     def match_at(self, row: int) -> KeywordLineMatch | None:
@@ -833,13 +1153,22 @@ class _WaferMatchesModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._matches)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        return 0 if parent.isValid() else 5
+        return 0 if parent.isValid() else 8
 
     def headerData(
         self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
     ) -> Any:
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return ("X, Y", "Bin", "Site", "Shot", "Matched Line")[section]
+            return (
+                "X, Y",
+                "Bin",
+                "Site",
+                "Shot",
+                "Prev Header",
+                "Current Header",
+                "Next Header",
+                "Matched Line",
+            )[section]
         return None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
@@ -857,16 +1186,27 @@ class _WaferMatchesModel(QAbstractTableModel):
                 return str(d.site)
             if col == 3:
                 return str(d.shot)
+            if col == 4:
+                return m.prev_header
+            if col == 5:
+                return m.test_header
+            if col == 6:
+                return m.next_header
             return m.line_text
+        if role == Qt.ItemDataRole.ToolTipRole and col in (4, 5, 6, 7):
+            val = (m.prev_header, m.test_header, m.next_header, m.line_text)[col - 4]
+            return val or None
         if role == Qt.ItemDataRole.FontRole:
             return self._mono
         if role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 1, 2, 3):
             return int(Qt.AlignmentFlag.AlignCenter)
         if role == Qt.ItemDataRole.ForegroundRole:
-            if col == 0:
+            if col in (0, 5):
                 return QColor(self._theme.accent)
             if col == 1:
                 return QColor(self._theme.pass_color if d.testresult == 1 else self._theme.fail_color)
+            if col in (4, 6):
+                return QColor(self._theme.text_secondary)
         return None
 
 
@@ -880,12 +1220,14 @@ class WaferKeywordFAResultsDialog(QDialog):
         result: WaferKeywordScanResult,
         *,
         scope_label: str = "",
+        context_label: str = "",
         theme: ThemeTokens = DARK_THEME,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._result = result
         self._scope_label = scope_label
+        self._context_label = context_label
         self._theme = theme
 
         self.setWindowFlags(
@@ -894,13 +1236,15 @@ class WaferKeywordFAResultsDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        scope_tag = f" [{scope_label}]" if scope_label else ""
+        combined_scope = " | ".join(p for p in (scope_label, context_label) if p)
+        scope_tag = f" [{combined_scope}]" if combined_scope else ""
+        self._scope_tag = scope_tag
         self.setWindowTitle(
             f"Keyword FA — '{result.keyword}'{scope_tag} ({len(result.matches):,} matches in {result.matched_die_count:,} dies)"
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowIcon(svg_qicon("search_fa", theme=theme, size=20))
-        self.resize(980, 560)
+        self.resize(1220, 600)
         self.setStyleSheet(build_qt_stylesheet(theme))
 
         layout = QVBoxLayout(self)
@@ -915,12 +1259,25 @@ class WaferKeywordFAResultsDialog(QDialog):
             self,
         )
         self.summary_lbl.setObjectName("inspectorMeta")
-        self.filter_edit = QLineEdit(self)
-        self.filter_edit.setPlaceholderText("Filter X,Y / Bin / Site / text...")
-        self.filter_edit.setFixedWidth(240)
         hdr.addWidget(self.summary_lbl, 1)
-        hdr.addWidget(self.filter_edit)
         layout.addLayout(hdr)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        lbl_ctx = QLabel("Context:", self)
+        self.context_combo = QComboBox(self)
+        self.context_combo.setMinimumWidth(360)
+        _populate_context_combo(
+            self.context_combo,
+            ((m.prev_header, m.test_header, m.next_header) for m in result.matches),
+        )
+        self.filter_edit = QLineEdit(self)
+        self.filter_edit.setPlaceholderText("Filter X,Y / Bin / Site / header / text...")
+        self.filter_edit.setFixedWidth(260)
+        filter_row.addWidget(lbl_ctx)
+        filter_row.addWidget(self.context_combo, 1)
+        filter_row.addWidget(self.filter_edit)
+        layout.addLayout(filter_row)
 
         self.model = _WaferMatchesModel(result.matches, theme)
         self.table = QTableView(self)
@@ -931,10 +1288,13 @@ class WaferKeywordFAResultsDialog(QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(22)
         hh = self.table.horizontalHeader()
-        for col, width in ((0, 80), (1, 56), (2, 54), (3, 54)):
+        for col, width in ((0, 78), (1, 52), (2, 50), (3, 50)):
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             hh.resizeSection(col, width)
-        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        for col in (4, 5, 6):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            hh.resizeSection(col, 160)
+        hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 1)
 
         btn_row = QHBoxLayout()
@@ -957,7 +1317,8 @@ class WaferKeywordFAResultsDialog(QDialog):
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
 
-        self.filter_edit.textChanged.connect(self._on_filter_changed)
+        self.filter_edit.textChanged.connect(lambda _t: self._apply_filters())
+        self.context_combo.currentIndexChanged.connect(lambda _i: self._apply_filters())
         self.table.clicked.connect(self._on_row_clicked)
         self.table.activated.connect(self._on_row_clicked)
         btn_copy.clicked.connect(self._copy_all)
@@ -965,12 +1326,17 @@ class WaferKeywordFAResultsDialog(QDialog):
         btn_save.clicked.connect(self._save_txt)
         btn_close.clicked.connect(self.close)
 
-    def _on_filter_changed(self, text: str) -> None:
-        self.model.set_filter(text)
+    def _apply_filters(self) -> None:
+        raw_ctx = self.context_combo.currentData()
+        ctx_key = raw_ctx if isinstance(raw_ctx, tuple) and len(raw_ctx) == 3 else None
+        self.model.set_filters(self.filter_edit.text(), ctx_key)
         self.summary_lbl.setText(
-            f"Keyword: '{self._result.keyword}'  |  Showing {self.model.rowCount():,} / "
-            f"{len(self._result.matches):,} matches — click row to open die datalog"
+            f"Keyword: '{self._result.keyword}'{self._scope_tag}  |  "
+            f"Showing {self.model.rowCount():,} / {len(self._result.matches):,} matches — click row to open die datalog"
         )
+
+    def _on_filter_changed(self, text: str) -> None:
+        self.filter_edit.setText(text)
 
     def _on_row_clicked(self, index: QModelIndex) -> None:
         match = self.model.match_at(index.row())
@@ -978,10 +1344,16 @@ class WaferKeywordFAResultsDialog(QDialog):
             self.matchActivated.emit(match)
 
     def _format_txt(self) -> str:
-        return "\n".join(
-            f"X={m.die.x},Y={m.die.y},Bin={m.die.bin},Site={m.die.site},Shot={m.die.shot}: {m.line_text}"
-            for m in self.model.current_matches()
-        )
+        out: list[str] = []
+        for m in self.model.current_matches():
+            base = f"X={m.die.x},Y={m.die.y},Bin={m.die.bin},Site={m.die.site},Shot={m.die.shot}"
+            if m.prev_header or m.test_header or m.next_header:
+                out.append(
+                    f"{base},Ctx=[{m.prev_header} | {m.test_header} | {m.next_header}]: {m.line_text}"
+                )
+            else:
+                out.append(f"{base}: {m.line_text}")
+        return "\n".join(out)
 
     def _copy_all(self) -> None:
         QApplication.clipboard().setText(self._format_txt())
@@ -994,9 +1366,33 @@ class WaferKeywordFAResultsDialog(QDialog):
             return
         with Path(path).open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
-            writer.writerow(["X", "Y", "Bin", "Site", "Shot", "MatchedLine"])
+            writer.writerow(
+                [
+                    "X",
+                    "Y",
+                    "Bin",
+                    "Site",
+                    "Shot",
+                    "PrevHeader",
+                    "CurrentHeader",
+                    "NextHeader",
+                    "MatchedLine",
+                ]
+            )
             for m in self.model.current_matches():
-                writer.writerow([m.die.x, m.die.y, m.die.bin, m.die.site, m.die.shot, m.line_text])
+                writer.writerow(
+                    [
+                        m.die.x,
+                        m.die.y,
+                        m.die.bin,
+                        m.die.site,
+                        m.die.shot,
+                        m.prev_header,
+                        m.test_header,
+                        m.next_header,
+                        m.line_text,
+                    ]
+                )
 
     def _save_txt(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
