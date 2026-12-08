@@ -24,6 +24,17 @@ from .parametric import (
     extract_fast_anchor_bytes,
     extract_value_from_line,
 )
+from .repair import (
+    DieRepairInfo,
+    RblkRepairEntry,
+    WaferRepairScanResult,
+    build_cam_repair_entries,
+    extract_header_test_no,
+    parse_cam_no_line,
+    parse_ra_after_before_line,
+    parse_rblk_cam_used_no,
+    parse_rblk_repairable_line,
+)
 
 if TYPE_CHECKING:
     from ..core.model import Die
@@ -167,11 +178,23 @@ def locate_matching_line(
     *,
     target_kind: str | None = None,
     occ_index: int = 0,
+    find_last: bool = False,
 ) -> int | None:
-    """Find 1-based line number matching `(target_kind, target_text)` at `occ_index`."""
+    """Find 1-based line number matching `(target_kind, target_text)` at `occ_index` (or last match)."""
+    use_kind = target_kind is not None and line_kinds is not None
+    if find_last:
+        last_exact: int | None = None
+        last_fallback: int | None = None
+        needle = target_text.strip()
+        for idx, body in enumerate(lines, 1):
+            if body == target_text or (needle and body.strip() == needle):
+                last_fallback = idx
+                if not use_kind or (idx - 1 < len(line_kinds) and line_kinds[idx - 1] == target_kind):
+                    last_exact = idx
+        return last_exact if last_exact is not None else last_fallback
+
     seen = 0
     fallback: int | None = None
-    use_kind = target_kind is not None and line_kinds is not None
     for idx, body in enumerate(lines, 1):
         if body != target_text:
             continue
@@ -662,6 +685,102 @@ def _iter_chunked_dual_find_lines(
                 na_pos = buf.find(needle_a, pos)
             if nb_pos != -1 and nb_pos < pos:
                 nb_pos = buf_b.find(nb, pos)
+
+
+def _iter_reverse_file_line_buffers(
+    path: Path,
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    chunk_size: int = 262_144,
+    spans: Sequence[tuple[int, int]] | None = None,
+) -> Iterable[bytes]:
+    """Yield complete line-aligned blocks in bottom-to-top order across `spans`."""
+    file_size = path.stat().st_size
+    if file_size == 0:
+        return
+    if spans is None:
+        ranges: list[tuple[int, int]] = [(0, file_size)]
+    else:
+        ranges = []
+        for st, en in sorted(spans):
+            s = max(0, st)
+            e = min(file_size, en)
+            if e <= s:
+                continue
+            if ranges and s <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], e))
+            else:
+                ranges.append((s, e))
+    if not ranges:
+        return
+
+    with path.open("rb") as fh:
+        for span_start, span_end in reversed(ranges):
+            if cancel_check is not None and cancel_check():
+                return
+            pos = span_end
+            carry = b""
+            while pos > span_start:
+                if cancel_check is not None and cancel_check():
+                    return
+                read_start = max(span_start, pos - chunk_size)
+                fh.seek(read_start)
+                chunk = fh.read(pos - read_start)
+                if not chunk:
+                    break
+                pos = read_start
+                data = chunk + carry if carry else chunk
+                if pos > span_start:
+                    first_nl = data.find(b"\n")
+                    if first_nl == -1:
+                        carry = data
+                        continue
+                    carry = data[:first_nl]
+                    buf = data[first_nl + 1 :]
+                    if buf:
+                        yield buf
+                else:
+                    if data:
+                        yield data
+                    carry = b""
+
+
+def _iter_reverse_chunked_multi_find_lines(
+    path: Path,
+    needles_lower: Sequence[bytes],
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    chunk_size: int = 262_144,
+    spans: Sequence[tuple[int, int]] | None = None,
+) -> Iterable[bytes]:
+    """Stream lines matching any of `needles_lower` in bottom-to-top order."""
+    needles = [n.lower() for n in needles_lower if n]
+    if not needles:
+        return
+    for buf in _iter_reverse_file_line_buffers(
+        path, cancel_check, chunk_size=chunk_size, spans=spans
+    ):
+        buf_l = buf.lower()
+        if not any(n in buf_l for n in needles):
+            continue
+        buf_len = len(buf)
+        line_hits: dict[int, int] = {}
+        for needle in needles:
+            pos = 0
+            while pos < buf_len:
+                hit = buf_l.find(needle, pos)
+                if hit == -1:
+                    break
+                nl_prev = buf.rfind(b"\n", 0, hit)
+                line_start = 0 if nl_prev == -1 else nl_prev + 1
+                nl_next = buf.find(b"\n", hit)
+                raw_end = buf_len if nl_next == -1 else nl_next
+                pos = buf_len if nl_next == -1 else nl_next + 1
+                if raw_end > line_start and buf[raw_end - 1] == 13:
+                    raw_end -= 1
+                line_hits[line_start] = raw_end
+        for line_start in sorted(line_hits, reverse=True):
+            yield buf[line_start : line_hits[line_start]]
 
 
 @dataclass
@@ -1197,6 +1316,7 @@ class DatalogStore:
         target_text: str,
         target_kind: str | None = None,
         occ_index: int = 0,
+        find_last: bool = False,
         cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[DatalogExtractResult, int | None]:
         """Extract single-die datalog and return 1-based line number matching target line."""
@@ -1216,6 +1336,7 @@ class DatalogStore:
             target_text,
             target_kind=target_kind,
             occ_index=occ_index,
+            find_last=find_last,
         )
         return res, located
 
@@ -1734,3 +1855,304 @@ class DatalogStore:
             with self._lock:
                 self._test_time_cache = matrix
         return matrix
+
+    def scan_repair_info_wafer(
+        self,
+        dies: Iterable[Die],
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_cb: Callable[[int, int, int], None] | None = None,
+    ) -> WaferRepairScanResult:
+        """Scan site datalogs bottom-to-top to collect per-die RBLK & ReadBack_CAM repair info."""
+        t0 = time.perf_counter()
+        target_dies = [d for d in dies if d.site > 0]
+        total_dies = len(target_dies)
+        if total_dies == 0:
+            return WaferRepairScanResult(
+                dies=[],
+                total_dies=0,
+                repaired_die_count=0,
+                rblk_die_count=0,
+                mismatch_die_count=0,
+                elapsed_sec=time.perf_counter() - t0,
+            )
+
+        by_site: dict[int, list[Die]] = {}
+        for d in target_dies:
+            by_site.setdefault(d.site, []).append(d)
+
+        total_sites = len(by_site)
+        lock = threading.Lock()
+        sites_done = 0
+        repaired_found = 0
+        cancelled = False
+
+        if progress_cb is not None:
+            progress_cb(0, total_sites, 0)
+
+        needles = (
+            b"####",
+            b"<<< test time",
+            b"rblk_cam_used_no",
+            b"ra=",
+            b"ra_block",
+            b"cam_no",
+        )
+
+        def _scan_site(site: int, site_dies: list[Die]) -> dict[tuple[int, int, int, int], DieRepairInfo]:
+            nonlocal sites_done, repaired_found, cancelled
+            site_out: dict[tuple[int, int, int, int], DieRepairInfo] = {}
+            if cancel_check is not None and cancel_check():
+                with lock:
+                    sites_done += 1
+                    cancelled = True
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, repaired_found)
+                return site_out
+
+            try:
+                site_path = locate_site_datalog(self.search_dir, self.lot, site)
+            except FileNotFoundError:
+                for d in site_dies:
+                    dkey = (d.sysdut, d.x, d.y, d.shot + 1)
+                    site_out[dkey] = DieRepairInfo(die=d)
+                with lock:
+                    sites_done += 1
+                    if progress_cb is not None:
+                        progress_cb(sites_done, total_sites, repaired_found)
+                return site_out
+
+            td_dies: dict[int, dict[tuple[int, int, int, int], Die]] = {}
+            for d in site_dies:
+                td = d.shot + 1
+                td_dies.setdefault(td, {})[(d.sysdut, d.x, d.y, td)] = d
+
+            size = site_path.stat().st_size
+            idx = self.index_site(site) if size > 0 else None
+            if idx is not None and any(t not in idx.td_spans for t in td_dies) and not idx.exact:
+                idx = self.index_site(site, exact=True)
+
+            site_repaired_count = 0
+            for td in sorted(td_dies):
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                shot_die_map = td_dies[td]
+                shot_die_keys = list(shot_die_map.keys())
+                spans = idx.td_spans.get(td) if idx is not None else None
+
+                rblk_used: dict[tuple[int, int, int, int], str] = {}
+                locked_rb: set[tuple[int, int, int, int]] = set()
+                locked_rblk: set[tuple[int, int, int, int]] = set()
+                shot_rb_locked = False
+                shot_rblk_locked = False
+
+                cur_ra: dict[tuple[int, int, int, int], list[tuple[int, str, str, str, bool]]] = {}
+                cur_cam_no: dict[tuple[int, int, int, int], list[tuple[str, str, bool]]] = {}
+                cur_rblk: dict[tuple[int, int, int, int], list[RblkRepairEntry]] = {}
+                pending_test_no: str | None = None
+
+                final_ra: dict[tuple[int, int, int, int], list[tuple[int, str, str, str, bool]]] = {}
+                final_cam_no: dict[tuple[int, int, int, int], list[tuple[str, str, bool]]] = {}
+                final_rb_hdr: dict[tuple[int, int, int, int], str] = {}
+                final_rblk: dict[tuple[int, int, int, int], list[RblkRepairEntry]] = {}
+                final_rblk_hdr: dict[tuple[int, int, int, int], str] = {}
+
+                if size > 0 and (spans is None or spans):
+                    for raw in _iter_reverse_chunked_multi_find_lines(
+                        site_path,
+                        needles,
+                        cancel_check=cancel_check,
+                        spans=spans,
+                    ):
+                        hdr = _parse_datalog_line_header(raw)
+                        if hdr is None:
+                            continue
+                        kind_b, raw_td = hdr
+                        if raw_td != td:
+                            continue
+                        body_bytes = raw[21:]
+                        body_l = body_bytes.lower()
+
+                        if b"rblk_cam_used_no" in body_l and kind_b in (84, 69):
+                            try:
+                                dkey = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            except ValueError:
+                                dkey = None
+                            if dkey is not None and dkey in shot_die_map and dkey not in rblk_used:
+                                val = parse_rblk_cam_used_no(body_bytes.decode("latin-1"))
+                                if val is not None:
+                                    rblk_used[dkey] = val
+
+                        if b"<<< test time" in body_l:
+                            cur_ra.clear()
+                            cur_cam_no.clear()
+                            cur_rblk.clear()
+                            pending_test_no = None
+                            if (
+                                shot_rb_locked
+                                and shot_rblk_locked
+                                and len(rblk_used) == len(shot_die_keys)
+                            ):
+                                break
+                            continue
+
+                        if b"####" in body_bytes and _TEST_HEADER_BYTES_RE.search(body_bytes):
+                            raw_hdr = body_bytes.decode("latin-1").strip()
+                            clean_hdr = extract_clean_header(raw_hdr)
+                            clean_l = clean_hdr.lower()
+                            is_shot_hdr = (
+                                kind_b in (71, 66, 70) and raw[2:16] == b"----:----,----"
+                            )
+                            if is_shot_hdr:
+                                affected = shot_die_keys
+                            elif kind_b in (84, 69):
+                                try:
+                                    hk = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                                except ValueError:
+                                    hk = None
+                                affected = [hk] if (hk is not None and hk in shot_die_map) else []
+                            else:
+                                affected = []
+
+                            if "readback_cam" in clean_l:
+                                for k in affected:
+                                    if k not in locked_rb:
+                                        locked_rb.add(k)
+                                        final_ra[k] = list(reversed(cur_ra.get(k, ())))
+                                        final_cam_no[k] = list(reversed(cur_cam_no.get(k, ())))
+                                        final_rb_hdr[k] = raw_hdr
+                                if is_shot_hdr:
+                                    shot_rb_locked = True
+                                    cur_ra.clear()
+                                    cur_cam_no.clear()
+                                    pending_test_no = None
+                                else:
+                                    for k in affected:
+                                        cur_ra.pop(k, None)
+                                        cur_cam_no.pop(k, None)
+                                    if len(locked_rb) == len(shot_die_keys):
+                                        shot_rb_locked = True
+                            elif "rblk_repair_analysis" in clean_l:
+                                for k in affected:
+                                    if k not in locked_rblk:
+                                        locked_rblk.add(k)
+                                        final_rblk[k] = list(reversed(cur_rblk.get(k, ())))
+                                        final_rblk_hdr[k] = raw_hdr
+                                if is_shot_hdr:
+                                    shot_rblk_locked = True
+                                    cur_rblk.clear()
+                                    pending_test_no = None
+                                else:
+                                    for k in affected:
+                                        cur_rblk.pop(k, None)
+                                    if len(locked_rblk) == len(shot_die_keys):
+                                        shot_rblk_locked = True
+                            else:
+                                hdr_tno = extract_header_test_no(clean_hdr)
+                                if hdr_tno is not None and (cur_ra or cur_cam_no or cur_rblk):
+                                    if pending_test_no is None:
+                                        pending_test_no = hdr_tno
+                                    elif pending_test_no != hdr_tno:
+                                        cur_ra.clear()
+                                        cur_cam_no.clear()
+                                        cur_rblk.clear()
+                                        pending_test_no = None
+                                else:
+                                    cur_ra.clear()
+                                    cur_cam_no.clear()
+                                    cur_rblk.clear()
+                                    pending_test_no = None
+                            if (
+                                shot_rb_locked
+                                and shot_rblk_locked
+                                and len(rblk_used) == len(shot_die_keys)
+                            ):
+                                break
+                            continue
+
+                        if kind_b in (84, 69):
+                            try:
+                                key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            except ValueError:
+                                continue
+                            if key not in shot_die_map:
+                                continue
+                            body_text = body_bytes.decode("latin-1")
+                            if not shot_rb_locked and key not in locked_rb:
+                                if b"ra=" in body_l:
+                                    parsed_ra = parse_ra_after_before_line(body_text)
+                                    if parsed_ra is not None:
+                                        cur_ra.setdefault(key, []).append(parsed_ra)
+                                if b"cam_no" in body_l:
+                                    parsed_cn = parse_cam_no_line(body_text)
+                                    if parsed_cn is not None:
+                                        cur_cam_no.setdefault(key, []).append(parsed_cn)
+                            if not shot_rblk_locked and key not in locked_rblk:
+                                if b"ra_block" in body_l and b"repairable" in body_l:
+                                    parsed_rb = parse_rblk_repairable_line(body_text)
+                                    if parsed_rb is not None:
+                                        cur_rblk.setdefault(key, []).append(parsed_rb)
+
+                    if cancel_check is not None and cancel_check():
+                        cancelled = True
+
+                for dkey, die in shot_die_map.items():
+                    cam_entries = build_cam_repair_entries(final_ra.get(dkey, ()))
+                    cam_no_list = final_cam_no.get(dkey, ())
+                    cam_no_after = ""
+                    cam_no_before = ""
+                    cam_no_mismatch = False
+                    for ca, cb, cm in cam_no_list:
+                        cam_no_after, cam_no_before = ca, cb
+                        if cm:
+                            cam_no_mismatch = True
+                            break
+                    info = DieRepairInfo(
+                        die=die,
+                        rblk_cam_used_no=rblk_used.get(dkey, ""),
+                        rblk_repairs=tuple(final_rblk.get(dkey, ())),
+                        cam_repairs=cam_entries,
+                        cam_no_after=cam_no_after,
+                        cam_no_before=cam_no_before,
+                        cam_no_mismatch=cam_no_mismatch,
+                        readback_header=final_rb_hdr.get(dkey, ""),
+                        rblk_header=final_rblk_hdr.get(dkey, ""),
+                    )
+                    site_out[dkey] = info
+                    if info.has_repair:
+                        site_repaired_count += 1
+
+            with lock:
+                sites_done += 1
+                repaired_found += site_repaired_count
+                if progress_cb is not None:
+                    progress_cb(sites_done, total_sites, repaired_found)
+            return site_out
+
+        merged: dict[tuple[int, int, int, int], DieRepairInfo] = {}
+        workers = min(2, max(1, total_sites))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for s_map in pool.map(
+                lambda pair: _scan_site(pair[0], pair[1]),
+                sorted(by_site.items()),
+            ):
+                merged.update(s_map)
+
+        ordered: list[DieRepairInfo] = []
+        for d in target_dies:
+            key = (d.sysdut, d.x, d.y, d.shot + 1)
+            ordered.append(merged.get(key, DieRepairInfo(die=d)))
+
+        repaired_die_count = sum(1 for r in ordered if r.has_repair)
+        rblk_die_count = sum(1 for r in ordered if r.rblk_repairs)
+        mismatch_die_count = sum(1 for r in ordered if r.has_mismatch)
+        return WaferRepairScanResult(
+            dies=ordered,
+            total_dies=total_dies,
+            repaired_die_count=repaired_die_count,
+            rblk_die_count=rblk_die_count,
+            mismatch_die_count=mismatch_die_count,
+            elapsed_sec=time.perf_counter() - t0,
+            cancelled=cancelled,
+        )

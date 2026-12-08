@@ -1,5 +1,12 @@
 # Change Log
 
+## [v1.1.0] - 2026-12-08
+- 工具列改為 Repair Info 並設計專屬圖示
+- 由檔尾掃描最後 ReadBack_CAM 與 RBLK
+- 顯示 rblk_cam_used_no 與補救區塊清單
+- 自動比對 After/Before 並紅底高亮異常
+- 支援明細／彙總切換、水平捲軸與點列跳檔
+
 ## [v1.0.1] - 2026-12-07
 - Keyword FA 新增前後測項上下文精確搜尋
 - 支援 Between 區間與 Strict 緊鄰模式

@@ -163,6 +163,13 @@ _ICONS: dict[str, str] = {
         '<circle cx="12" cy="8.5" r="3.5"/>'
         '<path d="M5.5 19.5a6.5 6.5 0 0 1 13 0"/>'
     ),
+    "repair_info": (
+        '<rect x="6" y="6" width="12" height="12" rx="2"/>'
+        '<path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>'
+        '<path d="M9.5 14.5 14.5 9.5" stroke="{accent}"/>'
+        '<circle cx="14.5" cy="9.5" r="1.4" fill="{accent}" stroke="none"/>'
+        '<circle cx="9.5" cy="14.5" r="1.4" fill="{accent}" stroke="none"/>'
+    ),
 }
 
 

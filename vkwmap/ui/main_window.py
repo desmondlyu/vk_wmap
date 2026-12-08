@@ -41,6 +41,7 @@ from ..datalog.index import (
     compile_wildcard_bytes,
 )
 from ..datalog.parametric import WaferParamScanResult, parse_numeric_fields
+from ..datalog.repair import DieRepairInfo, WaferRepairScanResult
 from ..parsers.registry import load_wafer_map
 from ..reports.csv_export import write_csv_map
 from ..reports.naming import default_csv_name
@@ -62,6 +63,7 @@ from .keyword_fa_dialogs import (
 )
 from .param_analysis_dialog import ParamAnalysisDialog, ParamExtractConfirmDialog
 from .qt_theme import build_qt_stylesheet, svg_qicon, svg_qpixmap
+from .repair_info_dialog import RepairInfoDialog
 from .report_charts import BinHistogramDialog, PerSiteHeatmapDialog
 from .update_dialog import UpdateDialog
 from .wafer_list import WaferListDialog
@@ -334,8 +336,12 @@ class MainWindow(QMainWindow):
         self.btn_export_csv = self._make_btn(
             "CSV", "export_csv", toolbar, self.action_export_csv
         )
-        self.btn_keyword = self._make_btn(
-            "Keyword", "keyword", toolbar, self.action_keyword_in_datalog
+        self.btn_repair_info = self._make_btn(
+            "Repair Info",
+            "repair_info",
+            toolbar,
+            self.action_repair_info,
+            tooltip="Scan wafer-wide Die Repair Info (rblk_cam_used_no, RBLK & ReadBack_CAM)",
         )
         self.btn_keyword_fa = self._make_btn(
             "Keyword FA",
@@ -358,7 +364,7 @@ class MainWindow(QMainWindow):
             self.btn_bin_report,
             self.btn_bin_per_site,
             self.btn_export_csv,
-            self.btn_keyword,
+            self.btn_repair_info,
             self.btn_keyword_fa,
         ):
             if isinstance(w, QPushButton):
@@ -591,6 +597,7 @@ class MainWindow(QMainWindow):
         m_func.addSeparator()
         self._reg_action(m_func.addAction("&Keyword in datalog", self.action_keyword_in_datalog), "keyword")
         self._reg_action(m_func.addAction("Keyword &FA", self.action_keyword_fa), "search_fa")
+        self._reg_action(m_func.addAction("&Repair Info", self.action_repair_info), "repair_info")
 
         m_zoom = mb.addMenu("&Zoom")
         self._reg_action(m_zoom.addAction("Show &All", self.wafer_view.zoom_all), "zoom_all")
@@ -818,6 +825,7 @@ class MainWindow(QMainWindow):
         *,
         jump_line: int | None = None,
         match: KeywordLineMatch | None = None,
+        jump_last_text: str | None = None,
     ) -> DatalogDialog | None:
         if self._wm is None or self._dlog_store is None:
             return None
@@ -840,6 +848,8 @@ class MainWindow(QMainWindow):
                 target_line = existing.locate_match_line(
                     match.line_text, match.occ_index, target_kind=match.kind
                 )
+            elif target_line is None and jump_last_text:
+                target_line = existing.locate_match_line(jump_last_text, find_last=True)
             if target_line is not None:
                 existing.jump_to_line(target_line)
             return existing
@@ -857,6 +867,19 @@ class MainWindow(QMainWindow):
                     target_text=match.line_text,
                     target_kind=match.kind,
                     occ_index=match.occ_index,
+                    cancel_check=self._is_shutting_down,
+                )
+                if target_line is None:
+                    target_line = located
+            elif jump_last_text:
+                res, located = self._dlog_store.extract_die_and_locate_line(
+                    die.site,
+                    die.sysdut,
+                    die.x,
+                    die.y,
+                    die.shot,
+                    target_text=jump_last_text,
+                    find_last=True,
                     cancel_check=self._is_shutting_down,
                 )
                 if target_line is None:
@@ -1644,6 +1667,67 @@ class MainWindow(QMainWindow):
         self._inspected_coord = (d.x, d.y)
         self._update_inspector(d.x, d.y, d)
         self.open_datalog_for_die(d, match=match_obj)
+
+    def action_repair_info(self, _checked: bool = False) -> None:
+        wm = self._require_map()
+        if wm is None or self._dlog_store is None:
+            return
+        if self._busy:
+            QMessageBox.information(
+                self, "Repair Info", "Another background task is already running."
+            )
+            return
+
+        all_dies = wm.visible_dies(require_bin=True)
+        store = self._dlog_store
+
+        def _done(result_obj: object, was_cancelled: bool) -> None:
+            if not isinstance(result_obj, WaferRepairScanResult):
+                self._set_busy(False, "Repair Info scan failed.", 0)
+                return
+            if result_obj.cancelled or was_cancelled:
+                self._set_busy(False, "Repair Info scan cancelled.", 0)
+                return
+            self._set_busy(
+                False,
+                f"Repair Info: {result_obj.repaired_die_count:,} repaired / {result_obj.total_dies:,} dies, "
+                f"Mismatch: {result_obj.mismatch_die_count:,} ({result_obj.elapsed_sec:.2f}s)",
+                100,
+            )
+            res_dlg = RepairInfoDialog(result_obj, theme=self._theme, parent=None)
+            res_dlg.dieRepairActivated.connect(self._on_repair_die_clicked)
+            res_dlg.finished.connect(
+                lambda _r, ref=res_dlg: self._fa_dialogs.remove(ref)
+                if ref in self._fa_dialogs
+                else None
+            )
+            self._fa_dialogs.append(res_dlg)
+            res_dlg.show()
+            res_dlg.raise_()
+
+        self._run_site_progress_task(
+            name="vkwmap-repair-info",
+            prog_title="Repair Info — Scanning Wafer",
+            keyword="ReadBack_CAM / RBLK",
+            scope_label=f"{len(all_dies):,} dies",
+            status_prefix="Repair Info",
+            scan_fn=lambda emit_cb: store.scan_repair_info_wafer(
+                all_dies,
+                cancel_check=self._is_cancelled,
+                progress_cb=emit_cb,
+            ),
+            on_done=_done,
+            error_title="Repair Info Error",
+        )
+
+    def _on_repair_die_clicked(self, info_obj: object) -> None:
+        if not isinstance(info_obj, DieRepairInfo):
+            return
+        d = info_obj.die
+        self._inspected_coord = (d.x, d.y)
+        self._update_inspector(d.x, d.y, d)
+        hdr = info_obj.jump_target_header()
+        self.open_datalog_for_die(d, jump_last_text=hdr or None)
 
     def _on_extract_param_requested(self, line_text: str, header_label: str) -> None:
         wm = self._wm

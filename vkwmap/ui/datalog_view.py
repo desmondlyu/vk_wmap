@@ -513,6 +513,7 @@ class DatalogDialog(QDialog):
         occ_index: int = 0,
         *,
         target_kind: str | None = None,
+        find_last: bool = False,
     ) -> int | None:
         """Find 1-based line number of `(target_kind, target_text)` at `occ_index`."""
         return locate_matching_line(
@@ -521,6 +522,7 @@ class DatalogDialog(QDialog):
             target_text,
             target_kind=target_kind,
             occ_index=occ_index,
+            find_last=find_last,
         )
 
     def _on_kw_prompt_finished(self, prompt: KeywordFAPromptDialog) -> None:

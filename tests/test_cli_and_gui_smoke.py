@@ -391,12 +391,13 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
         win.btn_bin_report,
         win.btn_bin_per_site,
         win.btn_export_csv,
-        win.btn_keyword,
+        win.btn_repair_info,
         win.btn_open_datalog,
         win.btn_repaint,
         win.btn_reset_colors,
     ):
         assert not btn.icon().isNull()
+    assert not hasattr(win, "btn_keyword")
     assert not hasattr(win, "btn_export_html")
     assert not hasattr(win, "btn_export_html_log")
     assert not hasattr(win, "action_export_html")
@@ -503,7 +504,9 @@ def test_cli_gui_flags_and_qt_semiconductor_ui_smoke(
     # Keyword FA button + Functions menu action + Site/Bin filter scope + WaferKeywordFAResultsDialog
     assert not win.btn_keyword_fa.icon().isNull()
     func_actions = [a.text() for m in win.menuBar().actions() if m.menu() is not None for a in m.menu().actions()]
+    assert "&Keyword in datalog" in func_actions
     assert "Keyword &FA" in func_actions
+    assert "&Repair Info" in func_actions
     assert "&HTML map" not in func_actions
     assert "HTML map &w/Log" not in func_actions
 
@@ -1918,5 +1921,176 @@ def test_keyword_fa_context_dialogs_and_datalog_shortcut_dual_theme(
     assert p1.prev_hdr_edit.text() == "10. Alpha test"
     assert p1.cur_hdr_edit.text() == "15. Mid test"
     assert p1.next_hdr_edit.text() == "20. Beta test"
+    win.close()
+    app.processEvents()
+
+
+def test_repair_info_dialog_and_mainwindow_dual_theme(
+    synthetic_wmd: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    import shutil
+
+    from PySide6.QtCore import QEventLoop, QTimer, Qt
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    from vkwmap.datalog.repair import (
+        CamRepairEntry,
+        DieRepairInfo,
+        RblkRepairEntry,
+        WaferRepairScanResult,
+    )
+    from vkwmap.ui.main_window import MainWindow
+    from vkwmap.ui.repair_info_dialog import RepairInfoDialog
+    from vkwmap.ui_common.theme import DARK_THEME, LIGHT_THEME
+
+    app = QApplication.instance() or QApplication([])
+
+    # Copy synthetic wafer + site datalogs and append Repair Info blocks into S0001
+    lot_dir = tmp_path / "rep_lot"
+    shutil.copytree(synthetic_wmd.parent, lot_dir)
+    wmd_copy = lot_dir / synthetic_wmd.name
+    wm = load_wafer_map(wmd_copy, mode="compat")
+    s1_dies = [d for d in wm.visible_dies(require_bin=True) if d.site == 1]
+    assert len(s1_dies) >= 2
+    d_ok, d_err = s1_dies[0], s1_dies[1]
+    s1_file = next(lot_dir.glob("*_S0001.txt"))
+    with s1_file.open("a", encoding="ascii") as fh:
+        fh.write(
+            "\n".join(
+                [
+                    f"G:----:----,----:{d_ok.shot + 1:03d}:############  100. RBLK_Repair_Analysis test  ############",
+                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA_BLOCK106 repairable; X=0x35000",
+                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:rblk_cam_used_no = 1",
+                    f"G:----:----,----:{d_ok.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, X (After) = 0x2002, X (Before) = 0x2002",
+                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, Y (After) = 0x  9, Y (Before) = 0x  9",
+                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, IO(After) = 0x  5, IO(Before) = 0x  5",
+                    f"G:----:----,----:{d_err.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+                    f"T:{d_err.sysdut:04d}:{d_err.x:04d},{d_err.y:04d}:{d_err.shot + 1:03d}:RA=18, X (After)[0] = 0x9000, X (Before)[0] = 0x9001",
+                ]
+            )
+            + "\n"
+        )
+
+    # 1. Dialog UI tests in Dark & Light themes
+    sample_res = WaferRepairScanResult(
+        dies=[
+            DieRepairInfo(
+                die=d_ok,
+                rblk_cam_used_no="1",
+                rblk_repairs=(RblkRepairEntry("RA_BLOCK106", "0x35000"),),
+                cam_repairs=(
+                    CamRepairEntry(
+                        ra=4,
+                        x_after="0x2002",
+                        x_before="0x2002",
+                        y_after="0x9",
+                        y_before="0x9",
+                        io_after="0x5",
+                        io_before="0x5",
+                    ),
+                ),
+                readback_header="############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+            ),
+            DieRepairInfo(
+                die=d_err,
+                cam_repairs=(
+                    CamRepairEntry(
+                        ra=18,
+                        x_after="0x9000",
+                        x_before="0x9001",
+                        x_mismatch=True,
+                    ),
+                ),
+                readback_header="############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+            ),
+        ],
+        total_dies=2,
+        repaired_die_count=2,
+        rblk_die_count=1,
+        mismatch_die_count=1,
+        elapsed_sec=0.05,
+    )
+
+    for idx, theme in enumerate((DARK_THEME, LIGHT_THEME)):
+        dlg = RepairInfoDialog(sample_res, theme=theme)
+        assert dlg.parent() is None
+        assert dlg.windowModality() == Qt.WindowModality.NonModal
+        assert dlg.table.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert dlg.table.horizontalHeader().stretchLastSection() is False
+        assert "Before ≠ After Mismatch: 1" in dlg.mismatch_badge.text()
+        assert dlg.model.columnCount() == 11
+        assert dlg.model.rowCount() == 2
+
+        dlg._set_status_filter("mismatch")
+        assert dlg.model.rowCount() == 1
+        assert "A:0x9000 ≠ B:0x9001" in str(
+            dlg.model.data(dlg.model.index(0, 8), Qt.ItemDataRole.DisplayRole)
+        )
+        dlg._set_status_filter("all")
+        dlg._set_view_mode("die")
+        assert dlg.model.columnCount() == 9
+        assert dlg.model.rowCount() == 2
+        assert dlg.table.columnWidth(8) >= 360
+        dlg._set_view_mode("entry")
+
+        if idx == 0:
+            csv_out = tmp_path / "repair_info.csv"
+            monkeypatch.setattr(
+                QFileDialog,
+                "getSaveFileName",
+                staticmethod(lambda *a, **kw: (str(csv_out), "CSV Files (*.csv)")),
+            )
+            dlg._export_csv()
+            csv_lines = csv_out.read_text(encoding="utf-8").splitlines()
+            assert csv_lines[0] == '"X, Y",Bin,Site,Shot,Status,rblk_cam_used_no,RBLK Repaired,RA,X,Y,IO'
+            assert "RA_BLOCK106(0x35000)" in csv_lines[1]
+            assert "A:0x9000 ≠ B:0x9001" in csv_lines[2]
+            monkeypatch.undo()
+        dlg.close()
+        app.processEvents()
+
+    # 2. End-to-end MainWindow.action_repair_info + click-to-jump
+    win = MainWindow()
+    win._settings.ini_path = tmp_path / "VK_WMap.INI"
+    win.open_file(wmd_copy)
+    win.show()
+    app.processEvents()
+
+    win.action_repair_info()
+    loop = QEventLoop()
+
+    def _poll_done() -> None:
+        if not win._busy and win._fa_dialogs:
+            loop.quit()
+
+    timer = QTimer()
+    timer.setInterval(20)
+    timer.timeout.connect(_poll_done)
+    timer.start()
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    timer.stop()
+    app.processEvents()
+
+    assert len(win._fa_dialogs) == 1
+    rep_dlg = win._fa_dialogs[0]
+    assert isinstance(rep_dlg, RepairInfoDialog)
+    assert rep_dlg._result.repaired_die_count >= 2
+    assert rep_dlg._result.mismatch_die_count == 1
+
+    # Click mismatched die -> opens DatalogDialog at ReadBack_CAM header
+    rep_dlg._set_status_filter("mismatch")
+    info_clicked = rep_dlg.model.info_at(0)
+    assert info_clicked is not None
+    win._on_repair_die_clicked(info_clicked)
+    app.processEvents()
+    opened_dlg = win._datalog_dialogs.get(
+        (info_clicked.die.x, info_clicked.die.y, info_clicked.die.site, info_clicked.die.shot)
+    )
+    assert opened_dlg is not None
+    assert "ReadBack_CAMInfo_onlyread_IBLK" in opened_dlg.editor.textCursor().block().text()
+
     win.close()
     app.processEvents()
