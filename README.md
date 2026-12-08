@@ -15,14 +15,14 @@
 <table>
 <tr><td align="left">
 
-🗺️ &nbsp;手上拿到 T5830 `.wmd` 晶圓圖，想在桌面圖形介面直接比對 `compat`／`full` 邊界與各顆 Die 的 Bin／Site 分布？<br>
+🗺️ &nbsp;手上拿到 T5830 `.wmd` rawdata，想在桌面圖形介面直接比對 `compat`／`full` 邊界與各顆 Die 的 Bin／Site 分布？<br>
 📊 &nbsp;想同一個視窗切換查看 Bin 分布長條圖、Per-Site 良率熱力圖與各 Shot 的 `Total Test Time`（耗時偏移）？<br>
-🔍 &nbsp;需要從多 Site Datalog 追查 `FAIL *`、前後測項上下文、彙整全晶圓 **Repair Info**（`rblk_cam_used_no`、`RBLK` 與 `ReadBack_CAM` After/Before 比對），並從單行數值拉出全片參數分布圖？
+🔍 &nbsp;需要從多 Site Datalog 追查 `FAIL *`、前後測項上下文、彙整整片wafer **Repair Info**（`rblk_cam_used_no`、`RBLK` 與 `ReadBack_CAM` After/Before 比對），並從單行數值拉出整片參數分布圖？
 
 </td></tr>
 </table>
 
-### ✨ 這個 repo 把 T5830 晶圓圖檢視、視覺化報表與 Datalog EFA／參數分析整合成一套 64-bit PySide6 桌面工具。
+### ✨ 這個 repo 把 T5830 test rawdata 檢視、視覺化報表與 Datalog EFA／參數分析整合成一套 64-bit PySide6 桌面工具。
 
 </div>
 
@@ -51,10 +51,9 @@ python -m vkwmap
 
 在 ATE 晶圓測試與失效分析（EFA）日常中，只看文字彙總表往往不夠。工程師在操作介面時還需要同步確認：
 
-- 原版 Grid 範圍（`compat`）與完整測試範圍（`full`）之間，是否排除了邊緣 Die？
-- 特定 Cat／Bin 或特定探針 Site 的良率異常與測試時間（`Total Test Time`）瓶頸，如何集中呈現？
-- 多顆問題 Die 的 Datalog 內，各類失敗主要集中在哪些測項（`#### *. * ####`）？
-- 開啟單顆 Die Datalog 後，能否快速過濾雜訊、以黃底標記搜尋關鍵字，並把關鍵量測欄位一鍵畫成整片 Wafer Heatmap？
+- 特定 Cat／Bin 或特定 Test Site 的良率異常與測試時間（`Total Test Time`）瓶頸，如何集中呈現？
+- 多顆問題 Die 的 Datalog 內，各類失效主要集中在哪些測項（`#### *. * ####`）？
+- 開啟單顆 Die Datalog 後，能否快速過濾雜訊、以黃底標記搜尋關鍵字，並把關鍵量測欄位一鍵畫成整片 Wafer Heatmap
 
 本 repo 將上述晶圓檢視、圖表互動與 Datalog 追查整合在同一個 64-bit PySide6 桌面視窗，全程以唯讀方式存取 rawdata。
 
@@ -63,7 +62,7 @@ python -m vkwmap
 ### 互動式晶圓圖與視覺化報表（PySide6 GUI）
 
 - **T5830 `.wmd` 雙模式解析**：支援 `compat` 與 `full` 切換，即時計算並在頂部 KPI 儀表列顯示 `VISIBLE`、`PASS`、`FAIL`、`YIELD` 與 `COMPAT EXCL.` 排除數量。
-- **高對比半導體雙主題與無捲軸版面**：支援 **ATE 深色**／**無塵室亮色** 雙主題切換（含高對比核取／單選方塊與客製 SVG 圖示）；縮放控制（`*` 還原全圖、`+` 放大、`-` 縮小）整合於主工具列，支援滑鼠左鍵拖曳框選放大（`Esc` 取消）與滾輪縮放。
+- **高對比半導體雙主題與無捲軸版面**：支援 **深色**／**亮色** 雙主題切換；縮放控制（`*` 還原全圖、`+` 放大、`-` 縮小）整合於主工具列，支援滑鼠左鍵拖曳框選放大（`Esc` 取消）與滾輪縮放。
 - **多欄位顯示、自訂色盤與統計圖表**：
   - 放大後格內顯示 Bin 編號，支援切換 `Data Bin`、`Site`、`Dlog ptr`、`Keyword` 等欄位模式，並透過 4×7 RGB 高對比 **Color Repaint** 色盤自訂各 Bin 顏色。
   - **Bin Report**：用長條圖（Histogram）呈現各 Bin 數量與佔比，支援 `Bin #`/`Count ↓` 排序、`Linear`/`Log` 尺度與 `Fail Only` 過濾。
@@ -72,8 +71,8 @@ python -m vkwmap
 ### Keyword FA、EFA by Cat/Site 與單顆 Die Datalog 分析
 
 - **高效能唯讀索引**：以唯讀 `mmap` 與 shot 邊界索引處理大型多 Site Datalog，背景掃描會顯示進度條，也能隨時按 `Cancel` 中止。
-- **Repair Info 全晶圓修補資訊總覽（工具列 `Repair Info` 按鈕，原 `Keyword` 保留於選單 `Functions → Keyword in datalog`）**：
-  - 從 Datalog 檔尾往上掃描每顆 Die 的最終結果，擷取最後一筆 `rblk_cam_used_no`（自動去掉 `0x` 與空白前導零，例如 `0x  2` 顯示為 `2`）、最後一個 `*RBLK_Repair_Analysis*` 的修補區塊（如 `RA_BLOCK106(0x35000)`），以及最後一個 `*ReadBack_CAM*` 內所有 `RA / X / Y / IO` 與 `CAM_No` 資訊（相容同測項編號下的巢狀子標題）。
+- **Repair Info 總覽（工具列 `Repair Info` 按鈕，原 `Keyword` 保留於選單 `Functions → Keyword in datalog`）**：
+  - 從 Datalog 檔尾往上掃描每顆 Die 的最終結果，擷取最後一筆 `rblk_cam_used_no`、最後一個 `*RBLK_Repair_Analysis*` 的修補區塊，以及最後一個 `*ReadBack_CAM*` 內所有 `RA / X / Y / IO` 與 `CAM_No` 資訊（相容同測項編號下的巢狀子標題）。
   - 自動比對 `After` 與 `Before` 數值（略過十六進位多餘空白），兩邊一致時直接顯示 `RA / X / Y / IO`；若任一軸或 `CAM_No` 不相符，整列以紅底醒目標示，並標記 `⚠ Before≠After` 與 `A:... ≠ B:...`。
   - 結果視窗採獨立視窗設計（不鎖定主畫面），支援 **`By Entry`**（每組 `RA` 一列，11 欄獨立顯示 `RA/X/Y/IO`）與 **`By Die`**（每顆 Die 一列，9 欄彙總）切換、`All Dies` / `Repaired Only` / `⚠ Mismatch Only` 篩選、依內容自動撐寬欄寬搭配水平捲軸，以及 `.CSV`／`.TXT` 匯出；點一下任一列就會開啟該顆 Die 的 Datalog，並直接定位到最後一個 `*ReadBack_CAM*`（或 `*RBLK_Repair_Analysis*`）位置。
 - **Keyword FA 全晶圓與單顆 Die 上下文精確搜尋**：支援依 `Site` / `Data Bin` 與前後測項（`↑ Prev Header` / `● Current Header` / `↓ Next Header`，含 `Between` 區間與 `Strict Adjacent (±1)` 模式）批次搜尋；設定與結果視窗皆為獨立視窗（不鎖定主畫面），點選清單項目即可精準跳到該行；亦可在 Datalog 右鍵選單一鍵帶入該行上下文搜尋。
@@ -81,15 +80,15 @@ python -m vkwmap
 - **Datalog 雜訊過濾、黃底搜尋與全片參數分析（Parametric Studio）**：
   - 雙擊任一 Die 開啟 Datalog 視窗後，上方提供 **Test Header 快速切換下拉選單**與三段檢視模式（**All** / **Clean** 隱藏 `*DUT Pass.` 與重複陣列行 / **Fail & Headers** 只看失敗與標題）。
   - 下方搜尋欄輸入單一關鍵字（`Enter` / `F3` / `F2`）會把**所有符合項目與目前定位到的那一行以黃底標記**。
-  - 右鍵點擊任一數值行或點擊工具列 **Extract Param**，可自動鎖定測項標題與數值欄位（如 `FB=`、`I=` 等）掃描整片晶圓，於獨立視窗同時呈現 **Wafer 連續色階 Heatmap**（支援 P1–P99 與 LSL/USL 超標紅框、雙擊 Die 開啟 Datalog）、**分布直方圖**與 **Per-Site 偏移圖**，並支援 `Push to Wafer Map`、`.CSV` 與 `.PNG` 匯出。
+  - 右鍵點擊任一數值行或點擊工具列 **Extract Param**，可自動鎖定測項標題與數值欄位（如 `FB=`、`I=` 等）掃描整片wafer，於獨立視窗同時呈現 **Wafer 連續色階 Heatmap**（支援 P1–P99 與 LSL/USL 超標紅框、雙擊 Die 開啟 Datalog）、**分布直方圖**與 **Per-Site 偏移圖**，並支援 `Push to Wafer Map`、`.CSV` 與 `.PNG` 匯出。
 
 ### 版本檢查與一鍵更新
 
-- **GitHub Releases 自動更新**：桌面版啟動後會在背景自動檢查 [Releases Latest](https://github.com/desmondlyu/vk_wmap/releases/latest)（不打擾操作，亦可由 **About Me → Check for Updates** 手動觸發），支援 SHA-256 驗證、跳過特定版本，並一鍵下載替代、自動重啟新版程式且保留原有 `VK_WMap.INI` 設定。
+- **GitHub Releases 自動更新**：桌面版啟動後會在背景自動檢查 [Releases Latest](https://github.com/desmondlyu/vk_wmap/releases/latest)（背景更新，亦可由 **About Me → Check for Updates** 手動觸發），支援 SHA-256 驗證、跳過特定版本，並一鍵下載替代、自動重啟新版程式且保留原有 `VK_WMap.INI` 設定。
 
 ## 使用流程
 
-### 1. 啟動並開啟晶圓圖
+### 1. 啟動並開啟 RAWDATA
 
 啟動 `VK_WMap.exe`（或 `python -m vkwmap`），透過 **Open** 或拖曳載入 `.wmd` 檔，程式會自動掃描同目錄內的 Wafer 與對應 Site Datalog 檔案；也可用 **Wafers** 按鈕切換同資料夾內其他晶圓。
 
@@ -104,7 +103,7 @@ python -m vkwmap
 - 在右側 **EFA by Cat/Site** 卡片挑選 Cat／Bin／Site 與關鍵字（預設 `FAIL *`），由上方 Test Header 直方圖快速看出主要失效測項，並點擊清單直接跳到對應 Datalog 行。
 - 使用工具列 **Keyword FA** 搭配 `Prev / Current / Next Header` 精確鎖定重複出現的測項區段，或雙擊晶圓上任一 Die 開啟 Datalog，切換 **Clean**／**Fail & Headers** 濾除雜訊、以關鍵字黃底標記定位問題行，或對關鍵數值行點選 **Extract Parameter from This Line...** 拉出全片 Wafer 參數熱圖。
 
-## 重要邊界
+## 重要邊界 (舊版程式問題，保留原本設計，只當參考)
 
 - **唯讀保護原始資料**：所有解析、`mmap` 索引與搜尋皆為唯讀存取，不會改寫原始 `.wmd` 或 Site Datalog rawdata。
 - **`compat` 與 `full` 顯示範圍差異**：預設 `compat` 模式沿用原版 Grid 邊界規則；若需要查看邊界外的所有測試 Die，請切換為 `full` 模式。
@@ -165,10 +164,6 @@ python -m pytest -v
 ### Datalog 單一關鍵字搜尋反黃會區分大小寫嗎？
 
 不會。在 Datalog 視窗下方搜尋欄輸入關鍵字按下 `Enter`／`F3`／`F2` 時，會不分大小寫比對；所有符合項目以亮黃底標記、目前定位的那一行以鮮黃底強調；清空搜尋欄或更換關鍵字就會自動取消標記。
-
-### 需要準備真實晶圓檔案才能跑自動化測試嗎？
-
-不需要。直接執行 `python -m pytest -v` 就會以內建合成資料跑完整測試；只有環境變數設定了 `VKWMAP_REAL_WMD` 與 `VKWMAP_GOLDEN_DIR` 時，才會額外執行實機對照驗證。
 
 ## 作者與授權
 
