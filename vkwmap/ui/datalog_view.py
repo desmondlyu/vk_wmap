@@ -541,10 +541,12 @@ class DatalogDialog(QDialog):
         if not kw:
             return
         ctx = context_filter if context_filter is not None else getattr(prompt, "context_filter", None)
-        self.search_edit.setText(kw)
+        wc_on = bool(getattr(prompt, "wildcard_enabled", False))
+        self.search_edit.setText(getattr(prompt, "raw_keyword", "") or kw)
         self._show_keyword_matches_dialog(
             kw,
             case_sensitive=case_sensitive,
+            wildcard=wc_on,
             context_filter=ctx,
         )
 
@@ -553,12 +555,14 @@ class DatalogDialog(QDialog):
         kw: str,
         *,
         case_sensitive: bool = False,
+        wildcard: bool = False,
         context_filter: KeywordContextFilter | None = None,
     ) -> DieKeywordMatchesDialog | None:
         rows = search_die_lines_with_context(
             self._result.lines,
             kw,
             case_sensitive=case_sensitive,
+            wildcard=wildcard,
             context_filter=context_filter,
         )
         ctx_label = context_filter.summary_label() if context_filter is not None else ""

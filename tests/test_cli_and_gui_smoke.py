@@ -1494,15 +1494,45 @@ def test_datalog_filter_outline_and_param_analysis_dialog(
         dlg.close()
 
         # ParamExtractConfirmDialog picks measurement field `I` by default
+        from vkwmap.datalog.parametric import DEFAULT_AGGREGATE_KEYS_TEXT
+
+        for theme in (DARK_THEME, LIGHT_THEME):
+            dlg_theme = ParamExtractConfirmDialog(
+                "Pass Leak Row 97 Block 2 (Vcc=2050mV; I=120nA)",
+                "15. icc1 test",
+                theme=theme,
+            )
+            dlg_theme.show()
+            app.processEvents()
+            assert dlg_theme.agg_keys_edit.isEnabled() is False
+            assert dlg_theme.btn_reset_keys.isEnabled() is False
+            dlg_theme.btn_agg.click()
+            app.processEvents()
+            assert dlg_theme.agg_keys_edit.isEnabled() is True
+            assert dlg_theme.btn_reset_keys.isEnabled() is True
+            dlg_theme.agg_keys_edit.setText("Row")
+            app.processEvents()
+            assert "Row *" in dlg_theme.preview_lbl.text()
+            assert "Block 2" in dlg_theme.preview_lbl.text()
+            dlg_theme.btn_reset_keys.click()
+            app.processEvents()
+            assert dlg_theme.agg_keys_edit.text() == DEFAULT_AGGREGATE_KEYS_TEXT
+            assert "Block *" in dlg_theme.preview_lbl.text()
+            dlg_theme.close()
+            dlg_theme.deleteLater()
+            app.processEvents()
+
         confirm = ParamExtractConfirmDialog(lines[4], "15. icc1 test", theme=DARK_THEME)
         assert len(confirm.field_buttons) == 2
         assert confirm.field_buttons[1].isChecked() is True
         confirm.btn_agg.click()
+        confirm.agg_keys_edit.setText("Row")
         confirm._on_accept()
         assert confirm.spec is not None
         assert confirm.spec.field_key == "I"
         assert confirm.spec.match_mode == "aggregate"
         assert confirm.spec.header_filter == "15. icc1 test"
+        assert "Row *" in confirm.spec.line_signature
         confirm.deleteLater()
 
         # Scan synthetic wafer & inspect ParamAnalysisDialog under Dark & Light themes
@@ -1792,7 +1822,49 @@ def test_keyword_fa_context_dialogs_and_datalog_shortcut_dual_theme(
     assert len(scan_all.matches) == 2
 
     # 1. Verify prompt, wafer result dialog, and single-die dialog in both Dark and Light themes
+    from vkwmap.datalog.parametric import DEFAULT_AGGREGATE_KEYS_TEXT
+
     for idx, theme in enumerate((DARK_THEME, LIGHT_THEME)):
+        wc_prompt = KeywordFAPromptDialog(
+            show_scope_filters=True,
+            available_dies=[die],
+            show_context_filters=True,
+            theme=theme,
+        )
+        wc_prompt.show()
+        app.processEvents()
+        assert wc_prompt.chk_wildcard.isChecked() is False
+        assert wc_prompt.wildcard_keys_edit.isEnabled() is False
+        assert wc_prompt.btn_reset_wc_keys.isEnabled() is False
+        assert wc_prompt.wc_preview_lbl.isVisible() is False
+
+        wc_prompt.chk_wildcard.setChecked(True)
+        app.processEvents()
+        assert wc_prompt.wildcard_keys_edit.isEnabled() is True
+        assert wc_prompt.btn_reset_wc_keys.isEnabled() is True
+        assert wc_prompt.wc_preview_lbl.isVisible() is True
+
+        raw_line = "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)"
+        wc_prompt.kw_edit.setText(raw_line)
+        wc_prompt.wildcard_keys_edit.setText("Start addr, DATA")
+        app.processEvents()
+        assert (
+            "Effective Pattern: T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=*; DATA=*)"
+            in wc_prompt.wc_preview_lbl.text()
+        )
+        wc_prompt.btn_reset_wc_keys.click()
+        app.processEvents()
+        assert wc_prompt.wildcard_keys_edit.text() == DEFAULT_AGGREGATE_KEYS_TEXT
+        wc_prompt.wildcard_keys_edit.setText("Start addr, DATA")
+        wc_prompt._on_submit()
+        assert wc_prompt.wildcard_enabled is True
+        assert wc_prompt.raw_keyword == raw_line
+        assert wc_prompt.keyword == "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=*; DATA=*)"
+        assert wc_prompt.wildcard_keys == "Start addr, DATA"
+        wc_prompt.close()
+        wc_prompt.deleteLater()
+        app.processEvents()
+
         prompt = KeywordFAPromptDialog(
             show_scope_filters=True,
             available_dies=[die],
@@ -1826,11 +1898,32 @@ def test_keyword_fa_context_dialogs_and_datalog_shortcut_dual_theme(
         )
         assert wafer_dlg.model.columnCount() == 8
         assert wafer_dlg.model.rowCount() == 2
+        assert wafer_dlg.filter_col_combo.count() == 9
+        assert wafer_dlg.filter_col_combo.currentData() == -1
         assert wafer_dlg.context_combo.count() == 3  # All + 2 distinct context chains
         wafer_dlg.context_combo.setCurrentIndex(1)
         assert wafer_dlg.model.rowCount() == 1
         wafer_dlg.context_combo.setCurrentIndex(0)
         assert wafer_dlg.model.rowCount() == 2
+
+        # Filter by specific column: "Matched Line" does not match Prev Header text
+        wafer_dlg.filter_col_combo.setCurrentIndex(
+            wafer_dlg.filter_col_combo.findText("Matched Line")
+        )
+        wafer_dlg.filter_edit.setText("107. QP3B32")
+        assert wafer_dlg.model.rowCount() == 0
+
+        # Filter by "X, Y" supports compact x,y without space
+        wafer_dlg.filter_col_combo.setCurrentIndex(
+            wafer_dlg.filter_col_combo.findText("X, Y")
+        )
+        wafer_dlg.filter_edit.setText(f"{die.x},{die.y}")
+        assert wafer_dlg.model.rowCount() == 2
+
+        # Filter by "Prev Header" matches the 107. QP3B32 row (also feeds CSV export check below)
+        wafer_dlg.filter_col_combo.setCurrentIndex(
+            wafer_dlg.filter_col_combo.findText("Prev Header")
+        )
         wafer_dlg.filter_edit.setText("107. QP3B32")
         assert wafer_dlg.model.rowCount() == 1
 
@@ -1880,8 +1973,20 @@ def test_keyword_fa_context_dialogs_and_datalog_shortcut_dual_theme(
     assert isinstance(die_matches_dlg, DieKeywordMatchesDialog)
     assert die_matches_dlg.model.columnCount() == 5
     assert die_matches_dlg.model.rowCount() == 2
+    assert die_matches_dlg.filter_col_combo.count() == 6
+    assert die_matches_dlg.filter_col_combo.currentData() == -1
     assert die_matches_dlg.context_combo.count() == 3
     die_matches_dlg.context_combo.setCurrentIndex(1)
+    assert die_matches_dlg.model.rowCount() == 1
+    die_matches_dlg.context_combo.setCurrentIndex(0)
+    die_matches_dlg.filter_col_combo.setCurrentIndex(
+        die_matches_dlg.filter_col_combo.findText("Matched Line")
+    )
+    die_matches_dlg.filter_edit.setText("107. QP3B32")
+    assert die_matches_dlg.model.rowCount() == 0
+    die_matches_dlg.filter_col_combo.setCurrentIndex(
+        die_matches_dlg.filter_col_combo.findText("Prev Header")
+    )
     assert die_matches_dlg.model.rowCount() == 1
     die_matches_dlg.close()
     d_dlg.close()
@@ -2029,11 +2134,49 @@ def test_repair_info_dialog_and_mainwindow_dual_theme(
             dlg.model.data(dlg.model.index(0, 8), Qt.ItemDataRole.DisplayRole)
         )
         dlg._set_status_filter("all")
+        dlg.show()
+        app.processEvents()
+        assert dlg.filter_col_combo.count() == 12
+        assert dlg.filter_col_combo.currentData() == -1
+
+        # Filter by specific column: rblk_cam_used_no="1" matches only d_ok (not d_err Site=1 / RA=18)
+        dlg.filter_col_combo.setCurrentIndex(dlg.filter_col_combo.findText("rblk_cam_used_no"))
+        dlg.filter_edit.setText("1")
+        app.processEvents()
+        assert dlg.model.rowCount() == 1
+        assert dlg.model.info_at(0) is not None and dlg.model.info_at(0).die == d_ok
+
+        # Filter by X="2002" matches d_ok; X="35000" does not match RBLK Repaired's 0x35000
+        dlg.filter_col_combo.setCurrentIndex(dlg.filter_col_combo.findText("X"))
+        dlg.filter_edit.setText("2002")
+        app.processEvents()
+        assert dlg.model.rowCount() == 1
+        dlg.filter_edit.setText("35000")
+        app.processEvents()
+        assert dlg.model.rowCount() == 0
+
+        # Filter by RBLK Repaired="9000" returns 0 (does not match X's 0x9000)
+        dlg.filter_col_combo.setCurrentIndex(dlg.filter_col_combo.findText("RBLK Repaired"))
+        dlg.filter_edit.setText("9000")
+        app.processEvents()
+        assert dlg.model.rowCount() == 0
+
+        # Switching view mode preserves shared columns ("Bin") and resets entry-only ("RA")
+        dlg.filter_edit.clear()
+        dlg.filter_col_combo.setCurrentIndex(dlg.filter_col_combo.findText("Bin"))
         dlg._set_view_mode("die")
         assert dlg.model.columnCount() == 9
         assert dlg.model.rowCount() == 2
         assert dlg.table.columnWidth(8) >= 360
+        assert dlg.filter_col_combo.count() == 10
+        assert dlg.filter_col_combo.currentText() == "Bin"
+
         dlg._set_view_mode("entry")
+        dlg.filter_col_combo.setCurrentIndex(dlg.filter_col_combo.findText("RA"))
+        dlg._set_view_mode("die")
+        assert dlg.filter_col_combo.currentData() == -1
+        dlg._set_view_mode("entry")
+        dlg.filter_col_combo.setCurrentIndex(0)
 
         if idx == 0:
             csv_out = tmp_path / "repair_info.csv"

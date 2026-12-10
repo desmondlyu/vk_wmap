@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 from ..core.binspec import parse_bin_spec
 from ..core.model import Die, WaferMap
 from ..datalog.parametric import (
+    DEFAULT_AGGREGATE_KEYS_TEXT,
     DieParamValue,
     ParamAggregation,
     ParamDieScope,
@@ -193,7 +194,7 @@ class ParamExtractConfirmDialog(QDialog):
         mode_row = QHBoxLayout()
         mode_row.setSpacing(8)
         self.btn_exact = QPushButton("Exact Line Only", card)
-        self.btn_agg = QPushButton("Aggregate Repeated Lines (Block/Pin/Row)", card)
+        self.btn_agg = QPushButton("Aggregate Repeated Lines", card)
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         for b in (self.btn_exact, self.btn_agg):
@@ -215,6 +216,29 @@ class ParamExtractConfirmDialog(QDialog):
         mode_row.addWidget(self.agg_combo)
         mode_row.addStretch(1)
         c_lay.addLayout(mode_row)
+
+        keys_row = QHBoxLayout()
+        keys_row.setSpacing(6)
+        self.lbl_agg_keys = QLabel("Wildcard Keys:", card)
+        self.lbl_agg_keys.setStyleSheet(
+            f"font-size: 8.5pt; color: {theme.text_secondary}; border: none; background: transparent;"
+        )
+        self.agg_keys_edit = QLineEdit(DEFAULT_AGGREGATE_KEYS_TEXT, card)
+        self.agg_keys_edit.setPlaceholderText("e.g. Row, Block, Start addr, DATA")
+        self.agg_keys_edit.setToolTip(
+            "Comma, slash, or semicolon separated keys (supports multi-word names like 'Start addr') whose following numeric / hex values are replaced with '*' in Aggregate mode."
+        )
+        self.agg_keys_edit.textChanged.connect(self._refresh_preview)
+        self.btn_reset_keys = QPushButton("Reset", card)
+        self.btn_reset_keys.setFixedHeight(26)
+        self.btn_reset_keys.setToolTip("Restore default wildcard keys")
+        self.btn_reset_keys.clicked.connect(
+            lambda: self.agg_keys_edit.setText(DEFAULT_AGGREGATE_KEYS_TEXT)
+        )
+        keys_row.addWidget(self.lbl_agg_keys)
+        keys_row.addWidget(self.agg_keys_edit, 1)
+        keys_row.addWidget(self.btn_reset_keys)
+        c_lay.addLayout(keys_row)
 
         # Options & Scope
         opt_row = QHBoxLayout()
@@ -303,9 +327,15 @@ class ParamExtractConfirmDialog(QDialog):
             die_scope=scope,
             bins=bins,
             sites=sites,
+            aggregate_keys=self.agg_keys_edit.text(),
         )
 
     def _refresh_preview(self) -> None:
+        is_agg = self.btn_agg.isChecked()
+        self.lbl_agg_keys.setEnabled(is_agg)
+        self.agg_keys_edit.setEnabled(is_agg)
+        self.btn_reset_keys.setEnabled(is_agg)
+
         spec = self._build_spec_preview()
         if spec is None:
             self.preview_lbl.setText("Rule Preview: (No numeric field selected)")

@@ -40,7 +40,11 @@ from ..datalog.index import (
     WaferKeywordScanResult,
     compile_wildcard_bytes,
 )
-from ..datalog.parametric import WaferParamScanResult, parse_numeric_fields
+from ..datalog.parametric import (
+    DEFAULT_AGGREGATE_KEYS_TEXT,
+    WaferParamScanResult,
+    parse_numeric_fields,
+)
 from ..datalog.repair import DieRepairInfo, WaferRepairScanResult
 from ..parsers.registry import load_wafer_map
 from ..reports.csv_export import write_csv_map
@@ -121,6 +125,8 @@ class MainWindow(QMainWindow):
         self._last_fa_current_header: str = ""
         self._last_fa_next_header: str = ""
         self._last_fa_context_mode: ContextMatchMode = "between"
+        self._last_fa_wildcard_enabled: bool = False
+        self._last_fa_wildcard_keys: str = DEFAULT_AGGREGATE_KEYS_TEXT
         self._efa_syncing = False
         self._efa_pair_counts: Counter[tuple[int, int | None]] = Counter()
         self._efa_visible_dies: list[Die] = []
@@ -1462,6 +1468,8 @@ class MainWindow(QMainWindow):
             initial_current_header=init_cur,
             initial_next_header=init_next,
             initial_context_mode=init_mode,
+            initial_wildcard_enabled=self._last_fa_wildcard_enabled,
+            initial_wildcard_keys=self._last_fa_wildcard_keys,
             theme=self._theme,
             parent=None,
         )
@@ -1483,15 +1491,19 @@ class MainWindow(QMainWindow):
 
         all_dies = wm.visible_dies(require_bin=True)
         keyword = prompt.keyword
+        wc_enabled = bool(getattr(prompt, "wildcard_enabled", False))
+        wc_keys = getattr(prompt, "wildcard_keys", DEFAULT_AGGREGATE_KEYS_TEXT)
         ctx_filter = getattr(prompt, "context_filter", KeywordContextFilter())
         ctx_label = getattr(prompt, "context_label", "")
-        self._last_fa_keyword = keyword
+        self._last_fa_keyword = getattr(prompt, "raw_keyword", "") or keyword
         self._last_fa_site_spec = prompt.site_spec
         self._last_fa_bin_spec = prompt.bin_spec
         self._last_fa_prev_header = getattr(prompt, "prev_header", "")
         self._last_fa_current_header = getattr(prompt, "current_header", "")
         self._last_fa_next_header = getattr(prompt, "next_header", "")
         self._last_fa_context_mode = getattr(prompt, "context_mode", "between")
+        self._last_fa_wildcard_enabled = wc_enabled
+        self._last_fa_wildcard_keys = wc_keys
         scope_label = prompt.scope_label
         prog_scope = " | ".join(p for p in (scope_label, ctx_label) if p)
         dies = filter_dies_by_site_and_bin(
@@ -1547,6 +1559,7 @@ class MainWindow(QMainWindow):
                 dies,
                 keyword,
                 case_sensitive=False,
+                wildcard=wc_enabled,
                 include_shot_headers=False,
                 context_filter=ctx_filter,
                 cancel_check=self._is_cancelled,

@@ -649,3 +649,67 @@ def test_keyword_fa_header_context_between_adjacent_and_exact_occ_index(
     assert die_hits[0].line_no == line_no
     assert die_hits[0].prev_header == "107. QP3B32 test"
     assert die_hits[0].next_header == "44. Pulse_Red_Auto_Pre_PGM test"
+
+
+def test_keyword_wildcard_wafer_and_single_die_search(tmp_path: Path) -> None:
+    from vkwmap.datalog.index import locate_matching_line, search_die_lines_with_context
+    from vkwmap.datalog.parametric import apply_wildcard_keys
+
+    lot = "WC_LOT"
+    die = Die(x=3, y=4, testresult=0, sitedut=1, sysdut=1, order=1, bin=96, site=1, shot=0)
+    s1 = tmp_path / f"{lot}_W01_20260101_S0001.txt"
+    s1.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:############ 70. NX3B03 test ############",
+                "T:0001:0003,0004:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+                "T:0001:0003,0004:001:T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=128; DATA=FF)",
+                "T:0001:0003,0004:001:T70 Fail NX3B03 Read(Vcc=1800mV; Start addr=0; DATA=0)",
+                "E:0001:0003,0004:001:DUT1, @Bin = 96",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+    store = DatalogStore(search_dir=tmp_path, lot=lot)
+    pattern = apply_wildcard_keys(
+        "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+        "Start addr, DATA",
+    )
+    assert pattern == "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=*; DATA=*)"
+
+    res_wc = store.scan_keyword_lines_wafer([die], pattern, wildcard=True)
+    assert [m.line_text for m in res_wc.matches] == [
+        "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+        "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=128; DATA=FF)",
+    ]
+
+    # Literal mode (wildcard=False) does not treat `*` as a wildcard
+    res_lit = store.scan_keyword_lines_wafer([die], pattern, wildcard=False)
+    assert res_lit.matches == []
+
+    # Jump-to-line lands on the second matched line accurately
+    ext = store.extract_die(
+        die.site,
+        die.sysdut,
+        die.x,
+        die.y,
+        die.shot,
+        include_shot_headers=True,
+        strip_prefix=True,
+    )
+    second = res_wc.matches[1]
+    target_line = locate_matching_line(
+        ext.lines,
+        ext.line_kinds,
+        second.line_text,
+        target_kind=second.kind,
+        occ_index=second.occ_index,
+    )
+    assert target_line == 3
+
+    # Single-die search also supports wildcard=True vs wildcard=False
+    die_wc = search_die_lines_with_context(ext.lines, pattern, wildcard=True)
+    assert [h.line_no for h in die_wc] == [2, 3]
+    assert search_die_lines_with_context(ext.lines, pattern, wildcard=False) == []

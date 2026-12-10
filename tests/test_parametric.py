@@ -7,6 +7,7 @@ from pathlib import Path
 from vkwmap.core.model import Die
 from vkwmap.datalog.index import DatalogStore
 from vkwmap.datalog.parametric import (
+    apply_wildcard_keys,
     compute_param_stats,
     extract_clean_header,
     extract_test_headers,
@@ -14,6 +15,7 @@ from vkwmap.datalog.parametric import (
     infer_param_spec_from_line,
     is_noise_line,
     is_real_fail_line,
+    parse_aggregate_keys,
     parse_numeric_fields,
     suggest_default_field_index,
 )
@@ -179,3 +181,114 @@ def test_scan_param_wafer_exact_aggregate_and_header_guard(tmp_path: Path) -> No
     st = compute_param_stats([10.0, 20.0, 30.0, 40.0], 5)
     assert st is not None
     assert st.count == 4 and st.missing == 1 and st.vmin == 10.0 and st.vmax == 40.0
+
+
+def test_parse_aggregate_keys_and_custom_wildcard_substitution(tmp_path: Path) -> None:
+    assert parse_aggregate_keys("Row, Block / blk; row* ; Pin= , Start addr ") == (
+        "Row",
+        "Block",
+        "blk",
+        "Pin",
+        "Start addr",
+    )
+    assert parse_aggregate_keys("") == ()
+    assert parse_aggregate_keys(["Row *", "Pin=", "ROW"]) == ("Row", "Pin")
+
+    assert (
+        apply_wildcard_keys(
+            "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=0; DATA=0)",
+            "Start addr, DATA",
+        )
+        == "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=*; DATA=*)"
+    )
+    assert (
+        apply_wildcard_keys(
+            "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=128; DATA=FF)",
+            "Start addr, DATA",
+        )
+        == "T70 Fail NX3B03 Read(Vcc=2050mV; Start addr=*; DATA=*)"
+    )
+    assert apply_wildcard_keys("Pass Leak Row#48 Block 2", "Row") == "Pass Leak Row#* Block 2"
+
+    # 1. Only "Row" specified -> Row 48 becomes Row *, Block 2 stays untouched
+    line_rb = "Pass Leak Row 48 Block 2 RA_Block.(Vcc=2050mV; I=680nA)"
+    flds_rb = parse_numeric_fields(line_rb)
+    spec_row_only = infer_param_spec_from_line(
+        line_rb,
+        "71. Leaky_Row test",
+        flds_rb[1],
+        match_mode="aggregate",
+        aggregate_keys="Row",
+    )
+    assert "Row *" in spec_row_only.line_signature
+    assert "Block 2" in spec_row_only.line_signature
+
+    # 2. Custom keys "T, D" on Unlock Write Status Register line -> T=*mS, D=0x*, Tspec untouched
+    line_td = "Fail Unlock Write Status Register RSR T=1mS (Vcc=2050mV; D=0x0; Tspec=5ms~15mS)"
+    flds_td = parse_numeric_fields(line_td)
+    spec_td = infer_param_spec_from_line(
+        line_td,
+        "59. UnLock_Write_SR2 test",
+        flds_td[0],
+        match_mode="aggregate",
+        aggregate_keys="T, D",
+    )
+    assert "T=*mS" in spec_td.line_signature
+    assert "D=0x*" in spec_td.line_signature
+    assert "Tspec=5ms~15mS" in spec_td.line_signature
+
+    # 3. Empty keys -> no extra index replaced
+    spec_empty = infer_param_spec_from_line(
+        line_rb,
+        "71. Leaky_Row test",
+        flds_rb[1],
+        match_mode="aggregate",
+        aggregate_keys="",
+    )
+    assert "Row 48" in spec_empty.line_signature
+    assert "Block 2" in spec_empty.line_signature
+
+    # 4. Custom keys "X, _U" -> X=0x* and _U*
+    line_xu = "Cell current X=0x3fff_UPPERRANG_U128 , I=89320nA"
+    flds_xu = parse_numeric_fields(line_xu)
+    spec_xu = infer_param_spec_from_line(
+        line_xu,
+        "88. Cell_Current",
+        flds_xu[0],
+        match_mode="aggregate",
+        aggregate_keys="X, _U",
+    )
+    assert "X=0x*" in spec_xu.line_signature
+    assert "_U*" in spec_xu.line_signature
+
+    # 5. scan_param_wafer with aggregate_keys="Row" aggregates across Rows within Block 0 only
+    lot = "CUSTOM_KEY_LOT"
+    d1 = Die(x=1, y=1, testresult=1, sitedut=1, sysdut=1, order=1, bin=1, site=1, shot=0)
+    s1_log = tmp_path / f"{lot}_Wafer01_20260101_S0001.txt"
+    s1_log.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:############ 71. Leaky_Row test ############",
+                "T:0001:0001,0001:001:Pass Leak Row 10 Block 0 (Vcc=2050mV; I=100nA)",
+                "T:0001:0001,0001:001:Pass Leak Row 20 Block 0 (Vcc=2050mV; I=250nA)",
+                "T:0001:0001,0001:001:Pass Leak Row 30 Block 1 (Vcc=2050mV; I=999nA)",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    store = DatalogStore(search_dir=tmp_path, lot=lot)
+    sample_blk0 = "Pass Leak Row 10 Block 0 (Vcc=2050mV; I=100nA)"
+    f_blk0 = parse_numeric_fields(sample_blk0)
+    spec_blk0 = infer_param_spec_from_line(
+        sample_blk0,
+        "############ 71. Leaky_Row test ############",
+        f_blk0[1],
+        match_mode="aggregate",
+        aggregation="max",
+        aggregate_keys="Row",
+    )
+    res_blk0 = store.scan_param_wafer([d1], spec_blk0)
+    assert len(res_blk0.values) == 1
+    assert res_blk0.values[0].value == 250.0
+    assert res_blk0.values[0].raw_count == 2

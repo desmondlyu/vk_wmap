@@ -424,20 +424,35 @@ def search_die_lines_with_context(
     keyword: str,
     *,
     case_sensitive: bool = False,
+    wildcard: bool = False,
     context_filter: KeywordContextFilter | None = None,
 ) -> list[DieKeywordLineMatch]:
     """Search single-die `lines` for `keyword` with optional header context filtering."""
     kw = keyword.strip()
     if not kw:
         return []
+    kw_re: re.Pattern[str] | None = None
+    if wildcard and ("*" in kw or "?" in kw):
+        core = kw.strip("*")
+        if not core or not any(ch not in ("*", "?") for ch in core):
+            return []
+        parts = [
+            r"[^\r\n]*" if ch == "*" else (r"[^\r\n]" if ch == "?" else re.escape(ch))
+            for ch in core
+        ]
+        kw_re = re.compile("".join(parts), 0 if case_sensitive else re.IGNORECASE)
     headers, sec_indices = _build_line_header_timeline(lines)
     needle = kw if case_sensitive else kw.lower()
     out: list[DieKeywordLineMatch] = []
     n_headers = len(headers)
     for line_no, ln in enumerate(lines, 1):
-        hay = ln if case_sensitive else ln.lower()
-        if needle not in hay:
-            continue
+        if kw_re is not None:
+            if kw_re.search(ln) is None:
+                continue
+        else:
+            hay = ln if case_sensitive else ln.lower()
+            if needle not in hay:
+                continue
         sec_idx = sec_indices[line_no - 1]
         if context_filter is not None and context_filter.is_active:
             if not matches_header_context(headers, sec_idx, context_filter):
@@ -1024,6 +1039,7 @@ class DatalogStore:
         keyword: str,
         *,
         case_sensitive: bool = False,
+        wildcard: bool = False,
         include_shot_headers: bool = False,
         context_filter: KeywordContextFilter | None = None,
         max_matches: int = 200_000,
@@ -1044,25 +1060,43 @@ class DatalogStore:
                 elapsed_sec=time.perf_counter() - t0,
             )
 
-        try:
-            kw_bytes = kw.encode("latin-1")
-        except UnicodeEncodeError:
-            return WaferKeywordScanResult(
-                keyword=kw,
-                matches=[],
-                total_dies=total_dies,
-                matched_die_count=0,
-                elapsed_sec=time.perf_counter() - t0,
-            )
-        if not kw_bytes:
-            return WaferKeywordScanResult(
-                keyword=kw,
-                matches=[],
-                total_dies=total_dies,
-                matched_die_count=0,
-                elapsed_sec=time.perf_counter() - t0,
-            )
-        kw_lower = kw_bytes.lower()
+        use_wildcard = wildcard and ("*" in kw or "?" in kw)
+        kw_re: re.Pattern[bytes] | None = None
+        kw_bytes = b""
+        kw_lower = b""
+        if use_wildcard:
+            try:
+                _, kw_re = compile_wildcard_bytes(kw, case_sensitive=case_sensitive)
+                anchor_bytes = _extract_wildcard_anchor(kw)
+            except (UnicodeEncodeError, ValueError):
+                return WaferKeywordScanResult(
+                    keyword=kw,
+                    matches=[],
+                    total_dies=total_dies,
+                    matched_die_count=0,
+                    elapsed_sec=time.perf_counter() - t0,
+                )
+        else:
+            try:
+                kw_bytes = kw.encode("latin-1")
+            except UnicodeEncodeError:
+                return WaferKeywordScanResult(
+                    keyword=kw,
+                    matches=[],
+                    total_dies=total_dies,
+                    matched_die_count=0,
+                    elapsed_sec=time.perf_counter() - t0,
+                )
+            if not kw_bytes:
+                return WaferKeywordScanResult(
+                    keyword=kw,
+                    matches=[],
+                    total_dies=total_dies,
+                    matched_die_count=0,
+                    elapsed_sec=time.perf_counter() - t0,
+                )
+            anchor_bytes = kw_bytes
+            kw_lower = kw_bytes.lower()
         ctx = context_filter or KeywordContextFilter()
         ctx_active = ctx.is_active
         prev_q, cur_q, next_q = ctx.normalized()
@@ -1133,7 +1167,7 @@ class DatalogStore:
                 for line_start, raw in _iter_chunked_dual_find_lines(
                     site_path,
                     b"####",
-                    kw_bytes,
+                    anchor_bytes,
                     case_sensitive_b=case_sensitive,
                     cancel_check=lambda: (
                         truncated or (cancel_check is not None and cancel_check())
@@ -1170,11 +1204,14 @@ class DatalogStore:
                                     if not dh or dh[-1] != hdr_clean:
                                         dh.append(hdr_clean)
 
-                    kw_hit = (
-                        (kw_bytes in body_bytes)
-                        if case_sensitive
-                        else (kw_lower in body_bytes.lower())
-                    )
+                    if kw_re is not None:
+                        kw_hit = kw_re.search(body_bytes) is not None
+                    else:
+                        kw_hit = (
+                            (kw_bytes in body_bytes)
+                            if case_sensitive
+                            else (kw_lower in body_bytes.lower())
+                        )
                     if not kw_hit:
                         continue
 

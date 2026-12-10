@@ -264,6 +264,11 @@ QPushButton:pressed {{
     background-color: {theme.accent};
     color: {theme.bg_app};
 }}
+QPushButton:disabled {{
+    background-color: {theme.bg_surface};
+    color: {theme.text_muted};
+    border-color: {theme.border};
+}}
 QPushButton[accent="true"] {{
     background-color: {theme.accent_dim};
     border: 1px solid {theme.accent};
@@ -295,6 +300,11 @@ QLineEdit, QComboBox, QPlainTextEdit, QTableWidget, QListWidget {{
 }}
 QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{
     border-color: {theme.accent};
+}}
+QLineEdit:disabled {{
+    background-color: {theme.bg_surface_alt};
+    color: {theme.text_muted};
+    border-color: {theme.border};
 }}
 QCheckBox {{
     spacing: 7px;

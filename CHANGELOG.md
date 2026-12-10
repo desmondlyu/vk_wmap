@@ -1,5 +1,11 @@
 # Change Log
 
+## [v1.2.0] - 2026-12-10
+- 參數擷取支援自訂 Wildcard Keys 與重置
+- Keyword FA 新增可開關變數萬用字元與預覽
+- Repair Info 結果篩選改為可指定目標欄位
+- Keyword FA 結果篩選改為可指定目標欄位
+
 ## [v1.1.0] - 2026-12-08
 - 工具列改為 Repair Info 並設計專屬圖示
 - 由檔尾掃描最後 ReadBack_CAM 與 RBLK

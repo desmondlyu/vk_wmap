@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -75,6 +76,7 @@ class _RepairTableModel(QAbstractTableModel):
         self._status_filter: RepairStatusFilter = "all"
         self._view_mode: RepairViewMode = "entry"
         self._filter_text: str = ""
+        self._filter_col: int = -1
         self._rows: list[_RepairRow] = []
         self._rebuild_rows()
 
@@ -88,6 +90,7 @@ class _RepairTableModel(QAbstractTableModel):
         status_filter: RepairStatusFilter | None = None,
         view_mode: RepairViewMode | None = None,
         text: str | None = None,
+        filter_col: int | None = None,
     ) -> None:
         if status_filter is not None:
             self._status_filter = status_filter
@@ -95,6 +98,8 @@ class _RepairTableModel(QAbstractTableModel):
             self._view_mode = view_mode
         if text is not None:
             self._filter_text = text.strip().lower()
+        if filter_col is not None:
+            self._filter_col = filter_col
         self.beginResetModel()
         self._rebuild_rows()
         self.endResetModel()
@@ -102,6 +107,29 @@ class _RepairTableModel(QAbstractTableModel):
     @property
     def view_mode(self) -> RepairViewMode:
         return self._view_mode
+
+    def _cell_text(self, row: _RepairRow, col: int) -> str:
+        return (
+            self._entry_cell_text(row, col)
+            if self._view_mode == "entry"
+            else self._die_cell_text(row, col)
+        )
+
+    def _row_matches_filter(self, row: _RepairRow, needle: str) -> bool:
+        if not needle:
+            return True
+        col_count = self.columnCount()
+        d = row.info.die
+        if self._filter_col >= 0:
+            if self._filter_col >= col_count:
+                return False
+            if self._filter_col == 0:
+                return needle in f"{d.x},{d.y}" or needle in f"{d.x}, {d.y}"
+            return needle in self._cell_text(row, self._filter_col).lower()
+
+        if needle in f"{d.x},{d.y}":
+            return True
+        return any(needle in self._cell_text(row, c).lower() for c in range(col_count))
 
     def _rebuild_rows(self) -> None:
         needle = self._filter_text
@@ -112,35 +140,16 @@ class _RepairTableModel(QAbstractTableModel):
             if self._status_filter == "mismatch" and not info.has_mismatch:
                 continue
 
-            d = info.die
-            rblk_sum = info.rblk_summary()
-            cam_sum = info.cam_summary()
-            base_match = (
-                not needle
-                or needle in f"{d.x},{d.y}"
-                or needle in f"{d.x}, {d.y}"
-                or needle in str(d.bin if d.bin is not None else "")
-                or needle in str(d.site)
-                or needle in str(d.shot)
-                or needle in info.status_text.lower()
-                or needle in info.rblk_cam_used_no.lower()
-                or needle in rblk_sum.lower()
-            )
-
             if self._view_mode == "die" or not info.cam_repairs:
-                if base_match or (needle and needle in cam_sum.lower()):
-                    rows.append(_RepairRow(info=info, cam=None))
+                cand = _RepairRow(info=info, cam=None)
+                if self._row_matches_filter(cand, needle):
+                    rows.append(cand)
                 continue
 
             for cam in info.cam_repairs:
-                if base_match or (
-                    needle
-                    and (
-                        needle in str(cam.ra)
-                        or needle in cam.summary_text().lower()
-                    )
-                ):
-                    rows.append(_RepairRow(info=info, cam=cam))
+                cand = _RepairRow(info=info, cam=cam)
+                if self._row_matches_filter(cand, needle):
+                    rows.append(cand)
         self._rows = rows
 
     def info_at(self, row: int) -> DieRepairInfo | None:
@@ -251,11 +260,7 @@ class _RepairTableModel(QAbstractTableModel):
         col = index.column()
 
         if role == Qt.ItemDataRole.DisplayRole:
-            return (
-                self._entry_cell_text(row, col)
-                if self._view_mode == "entry"
-                else self._die_cell_text(row, col)
-            )
+            return self._cell_text(row, col)
         if role == Qt.ItemDataRole.ToolTipRole:
             parts: list[str] = []
             if info.has_mismatch:
@@ -391,11 +396,21 @@ class RepairInfoDialog(QDialog):
         self.btn_view_entry.setChecked(True)
 
         ctrl_row.addStretch(1)
+        ctrl_row.addWidget(QLabel("Filter:", self))
+        self.filter_col_combo = QComboBox(self)
+        self.filter_col_combo.setFixedHeight(26)
+        self.filter_col_combo.setMinimumWidth(148)
+        self.filter_col_combo.setToolTip("Select which table column the filter text applies to")
+        ctrl_row.addWidget(self.filter_col_combo)
+
         self.filter_edit = QLineEdit(self)
-        self.filter_edit.setPlaceholderText("Filter X,Y / Bin / Site / RA / addr...")
-        self.filter_edit.setFixedWidth(250)
+        self.filter_edit.setFixedHeight(26)
+        self.filter_edit.setFixedWidth(210)
+        self.filter_edit.setClearButtonEnabled(True)
         ctrl_row.addWidget(self.filter_edit)
         layout.addLayout(ctrl_row)
+
+        self._rebuild_filter_columns()
 
         self.model = _RepairTableModel(result.dies, theme)
         self.table = QTableView(self)
@@ -433,6 +448,7 @@ class RepairInfoDialog(QDialog):
         self._apply_column_widths()
         self._refresh_summary()
 
+        self.filter_col_combo.currentIndexChanged.connect(self._on_filter_col_changed)
         self.filter_edit.textChanged.connect(self._on_filter_changed)
         self.table.clicked.connect(self._on_row_clicked)
         self.table.activated.connect(self._on_row_clicked)
@@ -504,6 +520,35 @@ class RepairInfoDialog(QDialog):
                 f"color: {self._theme.pass_color}; font-weight: 600;"
             )
 
+    def _current_filter_col(self) -> int:
+        raw = self.filter_col_combo.currentData()
+        return int(raw) if raw is not None else -1
+
+    def _update_filter_placeholder(self) -> None:
+        col_idx = self._current_filter_col()
+        if col_idx < 0:
+            self.filter_edit.setPlaceholderText("Filter all columns...")
+        else:
+            col_name = self.filter_col_combo.currentText()
+            self.filter_edit.setPlaceholderText(f"Filter {col_name}...")
+
+    def _rebuild_filter_columns(self) -> None:
+        prev_name = self.filter_col_combo.currentText() or "All Columns"
+        headers = self._table_headers()
+        self.filter_col_combo.blockSignals(True)
+        try:
+            self.filter_col_combo.clear()
+            self.filter_col_combo.addItem("All Columns", -1)
+            target_idx = 0
+            for col_i, name in enumerate(headers):
+                self.filter_col_combo.addItem(name, col_i)
+                if name == prev_name:
+                    target_idx = col_i + 1
+            self.filter_col_combo.setCurrentIndex(target_idx)
+        finally:
+            self.filter_col_combo.blockSignals(False)
+        self._update_filter_placeholder()
+
     def _set_status_filter(self, status_filter: RepairStatusFilter) -> None:
         self._status_filter = status_filter
         self.model.set_filters(status_filter=status_filter)
@@ -511,8 +556,17 @@ class RepairInfoDialog(QDialog):
 
     def _set_view_mode(self, view_mode: RepairViewMode) -> None:
         self._view_mode = view_mode
-        self.model.set_filters(view_mode=view_mode)
+        self._rebuild_filter_columns()
+        self.model.set_filters(
+            view_mode=view_mode,
+            filter_col=self._current_filter_col(),
+        )
         self._apply_column_widths()
+        self._refresh_summary()
+
+    def _on_filter_col_changed(self, _index: int) -> None:
+        self._update_filter_placeholder()
+        self.model.set_filters(filter_col=self._current_filter_col())
         self._refresh_summary()
 
     def _on_filter_changed(self, text: str) -> None:

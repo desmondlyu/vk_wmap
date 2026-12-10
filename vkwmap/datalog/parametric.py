@@ -72,6 +72,83 @@ _CONDITION_KEYS = frozenset(
     }
 )
 
+DEFAULT_AGGREGATE_KEYS: tuple[str, ...] = (
+    "Row",
+    "Block",
+    "Blk",
+    "Site",
+    "Pin",
+    "CH",
+    "X",
+)
+DEFAULT_AGGREGATE_KEYS_TEXT: str = ", ".join(DEFAULT_AGGREGATE_KEYS)
+
+
+def parse_aggregate_keys(raw: Sequence[str] | str) -> tuple[str, ...]:
+    """Parse user-entered wildcard keys (comma/slash/semicolon separated, allowing multi-word keys)."""
+    tokens: list[str]
+    if isinstance(raw, str):
+        tokens = re.split(r"[,/;]+", raw)
+    else:
+        tokens = [str(item) for item in raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        cleaned = _WS_RUN_RE.sub(" ", tok).strip().rstrip("*=").strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(cleaned)
+    return tuple(out)
+
+
+def apply_wildcard_keys(text: str, keys: Sequence[str] | str) -> str:
+    """Replace numeric / hex values following any `keys` in `text` with `*` wildcards."""
+    parsed = parse_aggregate_keys(keys)
+    out = text
+    for tok in sorted(parsed, key=len, reverse=True):
+        esc = r"\s+".join(re.escape(part) for part in tok.split())
+        if not esc:
+            continue
+        if tok.startswith("_"):
+            out = re.sub(rf"({esc})\d+\b", r"\1*", out)
+        else:
+            prefix = r"\b" if tok[0].isalnum() else ""
+            out = re.sub(
+                rf"{prefix}({esc})\s*=\s*0[xX][0-9a-fA-F]+",
+                r"\1=0x*",
+                out,
+                flags=re.I,
+            )
+            out = re.sub(
+                rf"{prefix}({esc})\s*=\s*(?!0[xX])[0-9a-fA-F]+(?=$|[;,)\]\s])",
+                r"\1=*",
+                out,
+                flags=re.I,
+            )
+            out = re.sub(
+                rf"{prefix}({esc})\s*=\s*(?!0[xX])[-+]?\d+(?:\.\d+)?",
+                r"\1=*",
+                out,
+                flags=re.I,
+            )
+            out = re.sub(
+                rf"{prefix}({esc})(\s*#?\s*)0[xX][0-9a-fA-F]+",
+                r"\g<1>\g<2>0x*",
+                out,
+                flags=re.I,
+            )
+            out = re.sub(
+                rf"{prefix}({esc})(\s*#?\s*)(?!0[xX])\d+",
+                r"\g<1>\g<2>*",
+                out,
+                flags=re.I,
+            )
+    return out
+
 
 @dataclass(slots=True, frozen=True)
 class ParsedParamField:
@@ -280,6 +357,7 @@ def infer_param_spec_from_line(
     bins: frozenset[int] | None = None,
     sites: frozenset[int] | None = None,
     name: str | None = None,
+    aggregate_keys: Sequence[str] | str | None = None,
 ) -> ParamExtractionSpec:
     """Build a reusable `ParamExtractionSpec` from an example datalog line and chosen field."""
     raw = line.strip()
@@ -299,10 +377,12 @@ def infer_param_spec_from_line(
     sig = re.sub(r"@Bin\s*=\s*-?\d+", "@Bin=*", sig, flags=re.I)
 
     if match_mode == "aggregate":
-        sig = re.sub(r"\b(Row|Block|Blk|Site)\s*#?\s*\d+", r"\1 *", sig, flags=re.I)
-        sig = re.sub(r"\b(Pin|CH|Ch)\s*=\s*\d+", r"\1=*", sig, flags=re.I)
-        sig = re.sub(r"\bX\s*=\s*0[xX][0-9a-fA-F]+", "X=0x*", sig, flags=re.I)
-        sig = re.sub(r"_([UL])(\d+)\b", r"_\1*", sig)
+        if aggregate_keys is None:
+            keys: Sequence[str] | str = DEFAULT_AGGREGATE_KEYS
+            sig = re.sub(r"_([UL])(\d+)\b", r"_\1*", sig)
+        else:
+            keys = aggregate_keys
+        sig = apply_wildcard_keys(sig, keys)
 
     sig = _WS_RUN_RE.sub(" ", sig).strip()
     if not sig.startswith("*"):
