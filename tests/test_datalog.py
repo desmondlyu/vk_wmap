@@ -713,3 +713,109 @@ def test_keyword_wildcard_wafer_and_single_die_search(tmp_path: Path) -> None:
     die_wc = search_die_lines_with_context(ext.lines, pattern, wildcard=True)
     assert [h.line_no for h in die_wc] == [2, 3]
     assert search_die_lines_with_context(ext.lines, pattern, wildcard=False) == []
+
+
+def test_early_binout_stops_global_gb_and_preserves_f_footer(tmp_path: Path) -> None:
+    lot = "SYN_BINOUT"
+    d_fail = Die(x=26, y=8, testresult=0, sitedut=10, sysdut=550, order=1, bin=98, site=1, shot=0)
+    d_pass = Die(x=27, y=8, testresult=1, sitedut=1, sysdut=541, order=2, bin=1, site=1, shot=0)
+    s1 = tmp_path / f"{lot}_W01_20260101_S0001.txt"
+    s1.write_text(
+        "\n".join(
+            [
+                "G:----:----,----:001:############   98. Repair_Algorithm_4BAM2 test  ############",
+                "T:0550:0026,0008:001:STEP_CHECK tag=early_fail",
+                "T:0541:0027,0008:001:STEP_CHECK tag=survivor",
+                "G:----:----,----:001:*** PowerDown(98) ***",
+                "E:0550:0026,0008:001:DUT10, @Bin = 98, Current DUT Test Time = 905 (sec)",
+                "G:----:----,----:001:############  142. Margin_Read test  ############",
+                "G:----:----,----:001:Margin_Read_Val = 123",
+                "T:0541:0027,0008:001:Pass Margin Read",
+                "E:0541:0027,0008:001:DUT1, @Bin = 1, Current DUT Test Time = 4755 (sec)",
+                "G:----:----,----:001:** BinOut All Dut!!!",
+                "F:----:----,----:001:**** All DUTs BinOut ****",
+                "F:----:----,----:001:Total Test Time = 4755.907 (S)",
+                "B:----:----,----:001:Test Tlow = 5",
+                "G:----:----,----:001:MAX_REJ_BIN_cnt = 250",
+                "F:----:----,----:001:End Gen_DL Procedure",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+    store = DatalogStore(search_dir=tmp_path, lot=lot)
+
+    # 1. extract_die stops G:/B: after each die's E:, while preserving F: footer lines
+    ext_fail = store.extract_die(
+        d_fail.site,
+        d_fail.sysdut,
+        d_fail.x,
+        d_fail.y,
+        d_fail.shot,
+        include_shot_headers=True,
+        strip_prefix=True,
+    )
+    assert ext_fail.lines == [
+        "############   98. Repair_Algorithm_4BAM2 test  ############",
+        "STEP_CHECK tag=early_fail",
+        "*** PowerDown(98) ***",
+        "DUT10, @Bin = 98, Current DUT Test Time = 905 (sec)",
+        "**** All DUTs BinOut ****",
+        "Total Test Time = 4755.907 (S)",
+        "End Gen_DL Procedure",
+    ]
+    assert ext_fail.line_kinds == ["G", "T", "G", "E", "F", "F", "F"]
+
+    ext_pass = store.extract_die(
+        d_pass.site,
+        d_pass.sysdut,
+        d_pass.x,
+        d_pass.y,
+        d_pass.shot,
+        include_shot_headers=True,
+        strip_prefix=True,
+    )
+    assert ext_pass.lines == [
+        "############   98. Repair_Algorithm_4BAM2 test  ############",
+        "STEP_CHECK tag=survivor",
+        "*** PowerDown(98) ***",
+        "############  142. Margin_Read test  ############",
+        "Margin_Read_Val = 123",
+        "Pass Margin Read",
+        "DUT1, @Bin = 1, Current DUT Test Time = 4755 (sec)",
+        "**** All DUTs BinOut ****",
+        "Total Test Time = 4755.907 (S)",
+        "End Gen_DL Procedure",
+    ]
+    assert ext_pass.line_kinds == ["G", "T", "G", "G", "G", "T", "E", "F", "F", "F"]
+
+    # 2. scan_keyword_lines_wafer isolates next_header and global G:/B: vs F: lines per die
+    res_step = store.scan_keyword_lines_wafer([d_fail, d_pass], "STEP_CHECK")
+    by_coord = {(m.die.x, m.die.y): m for m in res_step.matches}
+    assert by_coord[(26, 8)].test_header == "98. Repair_Algorithm_4BAM2 test"
+    assert by_coord[(26, 8)].next_header == ""
+    assert by_coord[(27, 8)].test_header == "98. Repair_Algorithm_4BAM2 test"
+    assert by_coord[(27, 8)].next_header == "142. Margin_Read test"
+
+    res_margin = store.scan_keyword_lines_wafer(
+        [d_fail, d_pass], "Margin_Read", include_shot_headers=True
+    )
+    assert {(m.die.x, m.die.y) for m in res_margin.matches} == {(27, 8)}
+
+    res_footer = store.scan_keyword_lines_wafer(
+        [d_fail, d_pass], "All DUTs BinOut", include_shot_headers=True
+    )
+    assert {(m.die.x, m.die.y) for m in res_footer.matches} == {(26, 8), (27, 8)}
+
+    # 3. scan_keyword_wafer parity with extract_die(include_shot_headers=True)
+    for kw, expected in (
+        ("Margin_Read_Val =", {(27, 8): "123"}),
+        ("Test Tlow =", {}),
+        ("Total Test Time =", {(26, 8): "4755.907", (27, 8): "4755.907"}),
+    ):
+        q = KeywordQuery(keyword=kw, mode="number")
+        got = store.scan_keyword_wafer(
+            [d_fail, d_pass], q, include_shot_headers=True, strip_prefix=True
+        )
+        assert got == expected

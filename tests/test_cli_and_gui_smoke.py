@@ -2060,23 +2060,30 @@ def test_repair_info_dialog_and_mainwindow_dual_theme(
     assert len(s1_dies) >= 2
     d_ok, d_err = s1_dies[0], s1_dies[1]
     s1_file = next(lot_dir.glob("*_S0001.txt"))
-    with s1_file.open("a", encoding="ascii") as fh:
-        fh.write(
-            "\n".join(
-                [
-                    f"G:----:----,----:{d_ok.shot + 1:03d}:############  100. RBLK_Repair_Analysis test  ############",
-                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA_BLOCK106 repairable; X=0x35000",
-                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:rblk_cam_used_no = 1",
-                    f"G:----:----,----:{d_ok.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
-                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, X (After) = 0x2002, X (Before) = 0x2002",
-                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, Y (After) = 0x  9, Y (Before) = 0x  9",
-                    f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, IO(After) = 0x  5, IO(Before) = 0x  5",
-                    f"G:----:----,----:{d_err.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
-                    f"T:{d_err.sysdut:04d}:{d_err.x:04d},{d_err.y:04d}:{d_err.shot + 1:03d}:RA=18, X (After)[0] = 0x9000, X (Before)[0] = 0x9001",
-                ]
-            )
-            + "\n"
-        )
+    orig_lines = s1_file.read_text(encoding="ascii").splitlines()
+    ok_e_prefix = f"E:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:"
+    err_e_prefix = f"E:{d_err.sysdut:04d}:{d_err.x:04d},{d_err.y:04d}:{d_err.shot + 1:03d}:"
+    ok_extra = [
+        f"G:----:----,----:{d_ok.shot + 1:03d}:############  100. RBLK_Repair_Analysis test  ############",
+        f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA_BLOCK106 repairable; X=0x35000",
+        f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:rblk_cam_used_no = 1",
+        f"G:----:----,----:{d_ok.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+        f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, X (After) = 0x2002, X (Before) = 0x2002",
+        f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, Y (After) = 0x  9, Y (Before) = 0x  9",
+        f"T:{d_ok.sysdut:04d}:{d_ok.x:04d},{d_ok.y:04d}:{d_ok.shot + 1:03d}:RA=4, IO(After) = 0x  5, IO(Before) = 0x  5",
+    ]
+    err_extra = [
+        f"G:----:----,----:{d_err.shot + 1:03d}:############   19. ReadBack_CAMInfo_onlyread_IBLK test  ############",
+        f"T:{d_err.sysdut:04d}:{d_err.x:04d},{d_err.y:04d}:{d_err.shot + 1:03d}:RA=18, X (After)[0] = 0x9000, X (Before)[0] = 0x9001",
+    ]
+    new_lines: list[str] = []
+    for ln in orig_lines:
+        if ln.startswith(ok_e_prefix):
+            new_lines.extend(ok_extra)
+        elif ln.startswith(err_e_prefix):
+            new_lines.extend(err_extra)
+        new_lines.append(ln)
+    s1_file.write_text("\n".join(new_lines) + "\n", encoding="ascii")
 
     # 1. Dialog UI tests in Dark & Light themes
     sample_res = WaferRepairScanResult(

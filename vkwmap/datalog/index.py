@@ -660,20 +660,26 @@ def _iter_chunked_dual_find_lines(
     needle_b: bytes,
     *,
     case_sensitive_b: bool = False,
+    extra_line_prefix: bytes | None = None,
     cancel_check: Callable[[], bool] | None = None,
     chunk_size: int = 262_144,
     spans: Sequence[tuple[int, int]] | None = None,
 ) -> Iterable[tuple[int, bytes]]:
-    """Stream lines matching either `needle_a` (exact) or `needle_b` via C `bytes.find`."""
+    """Stream lines matching `needle_a`, `needle_b`, or `extra_line_prefix` at line start."""
     if not needle_a or not needle_b:
         return
     nb = needle_b if case_sensitive_b else needle_b.lower()
+    same_needle = case_sensitive_b and needle_a == nb
+    nl_extra = (b"\n" + extra_line_prefix) if extra_line_prefix else None
     for buf_offset, buf, is_tail in _iter_file_line_buffers(
         path, cancel_check, chunk_size=chunk_size, spans=spans
     ):
-        buf_b = buf if case_sensitive_b else buf.lower()
+        buf_b = buf if (case_sensitive_b or same_needle) else buf.lower()
         if is_tail:
-            if buf.find(needle_a) != -1 or buf_b.find(nb) != -1:
+            hit_a = buf.find(needle_a) != -1
+            hit_b = False if same_needle else (buf_b.find(nb) != -1)
+            hit_ex = bool(extra_line_prefix and buf.startswith(extra_line_prefix))
+            if hit_a or hit_b or hit_ex:
                 raw_end = len(buf)
                 if raw_end > 0 and buf[raw_end - 1] == 13:
                     raw_end -= 1
@@ -682,12 +688,20 @@ def _iter_chunked_dual_find_lines(
 
         buf_len = len(buf)
         na_pos = buf.find(needle_a, 0)
-        nb_pos = buf_b.find(nb, 0)
-        while na_pos != -1 or nb_pos != -1:
-            if na_pos != -1 and (nb_pos == -1 or na_pos <= nb_pos):
-                hit = na_pos
-            else:
-                hit = nb_pos
+        nb_pos = -1 if same_needle else buf_b.find(nb, 0)
+        ex_pos = -1
+        if extra_line_prefix:
+            if buf.startswith(extra_line_prefix):
+                ex_pos = 0
+            elif nl_extra is not None:
+                m_ex = buf.find(nl_extra, 0)
+                if m_ex != -1:
+                    ex_pos = m_ex + 1
+        while na_pos != -1 or nb_pos != -1 or ex_pos != -1:
+            hit = -1
+            for cand in (na_pos, nb_pos, ex_pos):
+                if cand != -1 and (hit == -1 or cand < hit):
+                    hit = cand
             nl_prev = buf.rfind(b"\n", 0, hit)
             line_start = 0 if nl_prev == -1 else nl_prev + 1
             nl_next = buf.find(b"\n", hit)
@@ -698,8 +712,11 @@ def _iter_chunked_dual_find_lines(
             yield (buf_offset + line_start), buf[line_start:raw_end]
             if na_pos != -1 and na_pos < pos:
                 na_pos = buf.find(needle_a, pos)
-            if nb_pos != -1 and nb_pos < pos:
+            if not same_needle and nb_pos != -1 and nb_pos < pos:
                 nb_pos = buf_b.find(nb, pos)
+            if ex_pos != -1 and ex_pos < pos:
+                m_ex = buf.find(nl_extra, pos - 1) if nl_extra is not None else -1
+                ex_pos = (m_ex + 1) if m_ex != -1 else -1
 
 
 def _iter_reverse_file_line_buffers(
@@ -907,6 +924,7 @@ class DatalogStore:
                 mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
                 try:
                     cancelled = False
+                    seen_die_end = False
                     for st, en in spans:
                         if cancelled or (cancel_check is not None and cancel_check()):
                             break
@@ -915,10 +933,17 @@ class DatalogStore:
                                 cancelled = True
                                 break
                             raw = m.group(0)
+                            kind_b = raw[0] if raw else 0
+                            # Once this die has emitted E:, skip trailing G:/B: from sibling DUTs,
+                            # while keeping shot-end F: footer lines.
+                            if seen_die_end and kind_b in (71, 66):
+                                continue
                             byte_count += len(raw)
                             text = raw.decode("latin-1")
-                            line_kinds.append(chr(raw[0]) if raw else "")
+                            line_kinds.append(chr(kind_b) if raw else "")
                             lines.append(text[21:] if strip_prefix else text)
+                            if kind_b == 69:
+                                seen_die_end = True
                 finally:
                     mm.close()
 
@@ -991,9 +1016,20 @@ class DatalogStore:
             remaining = len(die_map)
             size = site_path.stat().st_size
             if size > 0 and remaining > 0:
-                for _offset, raw in _iter_chunked_matching_lines(
-                    site_path, kw_bytes, None, cancel_check
-                ):
+                line_iter = (
+                    _iter_chunked_dual_find_lines(
+                        site_path,
+                        kw_bytes,
+                        kw_bytes,
+                        case_sensitive_b=True,
+                        extra_line_prefix=b"E:",
+                        cancel_check=cancel_check,
+                    )
+                    if include_shot_headers
+                    else _iter_chunked_matching_lines(site_path, kw_bytes, None, cancel_check)
+                )
+                ended_dies: set[tuple[int, int, int, int]] = set()
+                for _offset, raw in line_iter:
                     if remaining <= 0 or (cancel_check is not None and cancel_check()):
                         break
                     hdr = _parse_datalog_line_header(raw)
@@ -1008,24 +1044,34 @@ class DatalogStore:
                             key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
                         except ValueError:
                             continue
-                        if key not in pending:
+                        if key in pending and (not include_shot_headers or kw_bytes in raw):
+                            text = raw.decode("latin-1")
+                            val = extract_keyword_value(
+                                (text[21:] if strip_prefix else text,), query
+                            )
+                            if val is not None:
+                                d = die_map[key]
+                                results[(d.x, d.y)] = val
+                                pending.remove(key)
+                                remaining -= 1
+                        if include_shot_headers and kind == 69:
+                            ended_dies.add(key)
+                    elif include_shot_headers and raw[2:16] == b"----:----,----":
+                        if kw_bytes not in raw:
                             continue
                         text = raw.decode("latin-1")
                         val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
                         if val is not None:
-                            d = die_map[key]
-                            results[(d.x, d.y)] = val
-                            pending.remove(key)
-                            remaining -= 1
-                    elif include_shot_headers and raw[2:16] == b"----:----,----":
-                        text = raw.decode("latin-1")
-                        val = extract_keyword_value((text[21:] if strip_prefix else text,), query)
-                        if val is not None:
-                            for key in list(pending):
+                            targets = (
+                                pending
+                                if kind == 70
+                                else [k for k in pending if k not in ended_dies]
+                            )
+                            for key in list(targets):
                                 d = die_map[key]
                                 results[(d.x, d.y)] = val
-                            remaining -= len(pending)
-                            pending.clear()
+                                pending.remove(key)
+                                remaining -= 1
 
             processed += len(site_dies)
             if progress_cb is not None:
@@ -1159,6 +1205,7 @@ class DatalogStore:
 
             shot_headers: dict[int, list[str]] = {}
             die_headers: dict[tuple[int, int, int, int], list[str]] = {}
+            ended_dies: set[tuple[int, int, int, int]] = set()
             occ_counts: dict[tuple[int, int, str, str], int] = {}
             candidates: list[tuple[Die, tuple[int, int, int, int], str, str, int, int, int]] = []
             candidate_cap = max(max_matches * 5, 500_000) if next_q else max_matches
@@ -1169,6 +1216,7 @@ class DatalogStore:
                     b"####",
                     anchor_bytes,
                     case_sensitive_b=case_sensitive,
+                    extra_line_prefix=b"E:",
                     cancel_check=lambda: (
                         truncated or (cancel_check is not None and cancel_check())
                     ),
@@ -1190,7 +1238,11 @@ class DatalogStore:
                                 if not sh or sh[-1] != hdr_clean:
                                     sh.append(hdr_clean)
                                 for dk, dh in die_headers.items():
-                                    if dk[3] == td and (not dh or dh[-1] != hdr_clean):
+                                    if (
+                                        dk[3] == td
+                                        and (kind_b == 70 or dk not in ended_dies)
+                                        and (not dh or dh[-1] != hdr_clean)
+                                    ):
                                         dh.append(hdr_clean)
                             elif kind_b in (84, 69):
                                 try:
@@ -1212,66 +1264,75 @@ class DatalogStore:
                             if case_sensitive
                             else (kw_lower in body_bytes.lower())
                         )
-                    if not kw_hit:
-                        continue
 
-                    kind_ch = chr(kind_b)
-                    hit_pairs: list[tuple[Die, tuple[int, int, int, int]]] = []
-                    if kind_b in (84, 69):
+                    if kw_hit:
+                        kind_ch = chr(kind_b)
+                        hit_pairs: list[tuple[Die, tuple[int, int, int, int]]] = []
+                        if kind_b in (84, 69):
+                            try:
+                                key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            except ValueError:
+                                key = None
+                            die = die_map.get(key) if key is not None else None
+                            if die is not None and key is not None:
+                                hit_pairs.append((die, key))
+                        elif include_shot_headers and raw[2:16] == b"----:----,----":
+                            for die in td_dies[td]:
+                                dkey = (die.sysdut, die.x, die.y, td)
+                                if kind_b != 70 and dkey in ended_dies:
+                                    continue
+                                hit_pairs.append((die, dkey))
+
+                        if hit_pairs:
+                            body_text = body_bytes.decode("latin-1")
+                            for die, dkey in hit_pairs:
+                                # Always increment occ_index before context pruning so jump-to-line lands accurately.
+                                occ_key = (die.x, die.y, kind_ch, body_text)
+                                occ = occ_counts.get(occ_key, 0)
+                                occ_counts[occ_key] = occ + 1
+
+                                timeline = (
+                                    die_headers[dkey]
+                                    if dkey in die_headers
+                                    else shot_headers.get(td, ())
+                                )
+                                sec_idx = len(timeline) - 1
+
+                                if ctx_active:
+                                    if cur_q and (sec_idx < 0 or cur_q not in timeline[sec_idx].lower()):
+                                        continue
+                                    if ctx.mode == "adjacent":
+                                        if prev_q and (
+                                            sec_idx < 1 or prev_q not in timeline[sec_idx - 1].lower()
+                                        ):
+                                            continue
+                                    elif prev_q:
+                                        found_prev = False
+                                        for j in range(sec_idx - 1, -1, -1):
+                                            hj = timeline[j].lower()
+                                            if prev_q in hj:
+                                                found_prev = True
+                                                break
+                                            if next_q and next_q in hj:
+                                                break
+                                        if not found_prev:
+                                            continue
+
+                                candidates.append(
+                                    (die, dkey, kind_ch, body_text, occ, line_start, sec_idx)
+                                )
+                                if len(candidates) > candidate_cap:
+                                    truncated = True
+                                    break
+
+                    if kind_b == 69:
                         try:
-                            key = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
+                            ekey = (int(raw[2:6]), int(raw[7:11]), int(raw[12:16]), td)
                         except ValueError:
-                            continue
-                        die = die_map.get(key)
-                        if die is None:
-                            continue
-                        hit_pairs.append((die, key))
-                    elif include_shot_headers and raw[2:16] == b"----:----,----":
-                        for die in td_dies[td]:
-                            hit_pairs.append((die, (die.sysdut, die.x, die.y, td)))
-                    else:
-                        continue
-
-                    body_text = body_bytes.decode("latin-1")
-                    for die, dkey in hit_pairs:
-                        # Always increment occ_index before context pruning so jump-to-line lands accurately.
-                        occ_key = (die.x, die.y, kind_ch, body_text)
-                        occ = occ_counts.get(occ_key, 0)
-                        occ_counts[occ_key] = occ + 1
-
-                        timeline = (
-                            die_headers[dkey]
-                            if dkey in die_headers
-                            else shot_headers.get(td, ())
-                        )
-                        sec_idx = len(timeline) - 1
-
-                        if ctx_active:
-                            if cur_q and (sec_idx < 0 or cur_q not in timeline[sec_idx].lower()):
-                                continue
-                            if ctx.mode == "adjacent":
-                                if prev_q and (
-                                    sec_idx < 1 or prev_q not in timeline[sec_idx - 1].lower()
-                                ):
-                                    continue
-                            elif prev_q:
-                                found_prev = False
-                                for j in range(sec_idx - 1, -1, -1):
-                                    hj = timeline[j].lower()
-                                    if prev_q in hj:
-                                        found_prev = True
-                                        break
-                                    if next_q and next_q in hj:
-                                        break
-                                if not found_prev:
-                                    continue
-
-                        candidates.append(
-                            (die, dkey, kind_ch, body_text, occ, line_start, sec_idx)
-                        )
-                        if len(candidates) > candidate_cap:
-                            truncated = True
-                            break
+                            ekey = None
+                        if ekey is not None and ekey in die_map:
+                            die_headers.setdefault(ekey, list(shot_headers.get(td, ())))
+                            ended_dies.add(ekey)
 
                     if truncated:
                         break
